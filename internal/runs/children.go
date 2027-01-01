@@ -159,7 +159,7 @@ func runLeft(ctx context.Context, db store.DB, row string) (int64, bool, error) 
 		), down AS (
 			SELECT r.id, r.apify_run_id FROM runs r JOIN up ON up.id = r.id WHERE r.reserved_micros > 0
 			UNION SELECT c.id, c.apify_run_id FROM down JOIN runs c ON c.parent_run_id = down.apify_run_id WHERE c.reserved_micros = 0
-		), top AS (SELECT r.id, coalesce(r.limit_micros, r.reserved_micros) AS limit_now, r.counted_at FROM runs r JOIN up ON up.id = r.id WHERE r.reserved_micros > 0)
+		), top AS (SELECT id, `+chargeLimit+` AS limit_now, counted_at FROM runs WHERE id IN (SELECT id FROM up) AND reserved_micros > 0)
 		SELECT limit_now - (SELECT coalesce(sum(`+Known+`), 0)::bigint FROM runs
 			WHERE id IN (SELECT id FROM down) AND id <> $1 AND (id = top.id OR counted_at >= top.counted_at)) FROM top`, row).Scan(&left)
 	if errors.Is(err, pgx.ErrNoRows) {

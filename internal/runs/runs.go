@@ -126,9 +126,9 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 		if err != nil {
 			return err
 		}
+		least := s.MinReserve(spec.MemoryMB)
 		// Every start with this key holds the same lock on the account, so
 		// concurrent ones cannot both use what is left of the key's limit.
-		least := s.MinReserve(spec.MemoryMB)
 		left, err := room(ctx, tx, b, spec.KeyID, least)
 		if err != nil {
 			return err

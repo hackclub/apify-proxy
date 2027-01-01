@@ -329,6 +329,22 @@ func TestRestartReservesAndCounts(t *testing.T) {
 	}
 }
 
+// Apify keeps the old charge limit, so the reservation gives no room to go on.
+func TestReopenNeedsRoomInTheChargeLimit(t *testing.T) {
+	e := newEnv(t)
+	s, _ := e.smallKey(e.account("Alpha", 1000), usd)
+	s.MaxMicros = 100
+	e.plan("0.0001", 0)
+	id := e.start(s)
+	e.settle(time.Minute)
+	if err := e.Reopen(e.ctx, id, s.KeyID); !errors.Is(err, ErrRunLimit) {
+		t.Errorf("%v", err)
+	}
+	if got := e.text("SELECT state FROM runs WHERE apify_run_id = $1", id); got != StateFinished {
+		t.Errorf("a refused run is %s", got)
+	}
+}
+
 func TestResurrectWithOtherMemory(t *testing.T) {
 	e := newEnv(t)
 	s, _ := e.smallKey(e.account("Alpha", 1000), 3*gb)
