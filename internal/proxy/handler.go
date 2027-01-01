@@ -198,6 +198,16 @@ func (c *call) active() error {
 	return nil
 }
 
+// mayStore refuses new storages and writes when nothing is left to spend. They
+// have no price of their own, so somebody else would pay for them. Reads and
+// deletions do not ask.
+func (h *Handler) mayStore(c *call) error {
+	if err := c.active(); err != nil {
+		return err
+	}
+	return startError(h.Runs.CheckRoom(c.ctx, c.id.AccountID, c.id.KeyID))
+}
+
 // --- Actors and tasks ---
 
 // actor resolves an Actor that the caller may use. A private Actor of the
@@ -566,7 +576,7 @@ func (h *Handler) storage(c *call) error {
 			return err
 		}
 		if c.r.Method != http.MethodDelete {
-			if err := c.active(); err != nil {
+			if err := h.mayStore(c); err != nil {
 				return err
 			}
 		}

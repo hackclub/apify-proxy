@@ -33,7 +33,7 @@ func (s *storageInfo) snapshot() map[string]any {
 }
 
 func (h *Handler) createStorage(c *call) error {
-	if err := c.active(); err != nil {
+	if err := h.mayStore(c); err != nil {
 		return err
 	}
 	body, err := c.body()

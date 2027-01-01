@@ -150,7 +150,8 @@ func room(ctx context.Context, db store.DB, b *budget, key string, least int64) 
 }
 
 // CheckRoom refuses a caller who has nothing left for a new run, before any
-// work is done for it. It takes no lock, so Begin still decides.
+// work is done for it. It takes no lock, so Begin still decides. Writes to
+// storages ask the same, and there nothing else decides.
 func (s *Service) CheckRoom(ctx context.Context, account, key string) error {
 	b, err := s.readBudget(ctx, s.Store.Pool, account, key, "")
 	if err != nil {
