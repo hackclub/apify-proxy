@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,10 +20,48 @@ import (
 	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
-// startOptions are query parameters of a start. They mean nothing, or
-// something else, to the storage that a sync request returns.
-var startOptions = []string{"timeout", "memory", "maxItems", "maxTotalChargeUsd", "restartOnError", "build", "webhooks",
-	"forcePermissionLevel", "waitForFinish", "outputRecordKey"}
+// startOptions are the query parameters that go to Apify with a start. They
+// mean nothing, or something else, to the storage that a sync request returns.
+var startOptions = []string{"timeout", "memory", "maxItems", "maxTotalChargeUsd", "restartOnError", "build", permissionOption}
+
+// permissionOption is documented for Actors, but not for tasks.
+const permissionOption = "forcePermissionLevel"
+
+// knownOption reports whether Apify documents a query parameter for this way to
+// start a run. See https://docs.apify.com/api/v2, where each has its own page.
+func knownOption(m policy.Match, name string) bool {
+	if slices.Contains(startOptions, name) {
+		return name != permissionOption || m.Task == ""
+	}
+	//exhaustive:ignore
+	switch m.Kind {
+	case policy.StartRun:
+		return name == "waitForFinish"
+	case policy.RunSync:
+		return name == "outputRecordKey"
+	case policy.RunSyncItems:
+		return slices.Contains(cache.ItemParams, name)
+	}
+	return false
+}
+
+// startQuery reads the query of a start and refuses options that are not known.
+func startQuery(c *call) (url.Values, error) {
+	query, err := url.ParseQuery(c.query)
+	if err != nil {
+		return nil, fail(http.StatusBadRequest, "invalid-query", "The query string is malformed.")
+	}
+	const kind = "start-option-not-allowed"
+	if query.Has("webhooks") {
+		return nil, fail(http.StatusBadRequest, kind, "This proxy does not support webhooks. Start the run without them, then poll GET /v2/actor-runs/{runId}, where waitForFinish can wait for the end.")
+	}
+	for _, name := range slices.Sorted(maps.Keys(query)) {
+		if !knownOption(c.m, name) {
+			return nil, fail(http.StatusBadRequest, kind, fmt.Sprintf("%.50q is not a known option of this endpoint. Names are case-sensitive.", name))
+		}
+	}
+	return query, nil
+}
 
 // target is a resolved Actor or task to start.
 type target struct {
@@ -83,8 +122,7 @@ func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) plan {
 	if s := c.id.CacheTTLSeconds; s != nil {
 		p.ttl = time.Duration(*s) * time.Second
 	}
-	// A hit would not fire the caller's webhooks.
-	if p.ttl <= 0 || query.Has("webhooks") {
+	if p.ttl <= 0 {
 		return p
 	}
 	p.read = true
@@ -197,6 +235,10 @@ func (h *Handler) start(c *call) error {
 	if err := c.active(); err != nil {
 		return err
 	}
+	query, err := startQuery(c)
+	if err != nil {
+		return err
+	}
 	t, err := h.target(c)
 	if err != nil {
 		return err
@@ -205,7 +247,6 @@ func (h *Handler) start(c *call) error {
 	if err != nil {
 		return err
 	}
-	query, _ := url.ParseQuery(c.query)
 	limit, err := h.chargeLimit(c, query)
 	if err != nil {
 		return err
@@ -329,13 +370,17 @@ func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use 
 	if err != nil {
 		return nil, nil, startError(err)
 	}
-	q := maps.Clone(query)
-	// The proxy waits by itself, after it has recorded the run.
-	q.Del("waitForFinish")
-	q.Del("outputRecordKey")
+	// The rest is for the answer. The proxy also waits by itself, after it has
+	// recorded the run.
+	q := url.Values{}
+	for _, name := range startOptions {
+		if v, ok := query[name]; ok {
+			q[name] = v
+		}
+	}
 	if !h.AllowFullPermissionActors {
 		// A full-permission run could read every tenant's data.
-		q.Set("forcePermissionLevel", "LIMITED_PERMISSIONS")
+		q.Set(permissionOption, "LIMITED_PERMISSIONS")
 	}
 	run, resp, err := h.Runs.Launch(c.ctx, p, t.path, q, upstreamHeader(c.r.Header), body)
 	if resp != nil {

@@ -129,7 +129,6 @@ func TestCacheControl(t *testing.T) {
 	}
 	a.wantCache("BYPASS", runs1, "{}", "Cache-Control", "max-age=0")
 	a.wantCache("HIT", runs1, "{}", "Cache-Control", "max-age=60")
-	a.wantCache("BYPASS", runs1+"?webhooks=W10", "{}")
 	e.age(2 * time.Minute)
 	a.wantCache("MISS", runs1, "{}", "Cache-Control", "max-age=60")
 }

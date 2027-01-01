@@ -19,10 +19,13 @@ import (
 	"github.com/hackclub/apify-proxy/internal/apify"
 )
 
-// outputParams shape the answer but not the run.
-var outputParams = []string{"waitForFinish", "outputRecordKey", "format", "clean", "offset", "limit", "fields", "outputFields",
+// ItemParams are the query parameters that shape dataset items.
+var ItemParams = []string{"format", "clean", "offset", "limit", "fields", "outputFields",
 	"omit", "unwind", "flatten", "desc", "attachment", "delimiter", "bom", "xmlRoot", "xmlRow", "skipHeaderRow", "skipHidden",
 	"skipEmpty", "simplified", "view", "skipFailedPages", "feedTitle", "feedDescription"}
+
+// outputParams shape the answer but not the run.
+var outputParams = append([]string{"waitForFinish", "outputRecordKey"}, ItemParams...)
 
 // Key returns the SHA-256 that identifies equal starts. It reports false when
 // the request cannot be compared safely. Unknown query parameters count as
