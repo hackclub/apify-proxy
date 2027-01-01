@@ -40,9 +40,6 @@ type Run struct {
 		UserAgent  string `json:"userAgent"`
 		ActorRunID string `json:"actorRunId"`
 	} `json:"meta"`
-	Options struct {
-		MaxTotalChargeUSD *json.Number `json:"maxTotalChargeUsd"`
-	} `json:"options"`
 }
 
 // Terminal reports whether the run has ended.

@@ -33,9 +33,10 @@ type Config struct {
 	HCBClientSecret string
 	HCBParentOrgID  string
 
-	EncryptionKey []byte
-	AdminUsername string
-	AdminPassword string
+	EncryptionKey     []byte
+	encryptionKeyText string // original encoding for log redaction
+	AdminUsername     string
+	AdminPassword     string
 
 	CacheDefaultTTL time.Duration
 	MaxBodyBytes    int64
@@ -73,9 +74,9 @@ func Load(getenv func(string) string) (*Config, error) {
 		HCBClientSecret: l.get("HCB_CLIENT_SECRET"),
 		HCBParentOrgID:  l.get("HCB_PARENT_ORG_ID"),
 
-		EncryptionKey: l.key("TOKEN_ENCRYPTION_KEY"),
-		AdminUsername: l.required("ADMIN_USERNAME"),
-		AdminPassword: l.required("ADMIN_PASSWORD"),
+		encryptionKeyText: l.required("TOKEN_ENCRYPTION_KEY"),
+		AdminUsername:     l.required("ADMIN_USERNAME"),
+		AdminPassword:     l.required("ADMIN_PASSWORD"),
 
 		CacheDefaultTTL: l.duration("CACHE_DEFAULT_TTL", 24*time.Hour, 0),
 		MaxBodyBytes:    l.integer("MAX_BODY_BYTES", 32<<20, 1024, 1<<30),
@@ -93,6 +94,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		BillingInterval: l.duration("BILLING_INTERVAL", 24*time.Hour, 10*time.Millisecond),
 		ReconcileWindow: l.duration("BILLING_RECONCILE_WINDOW", 2*time.Hour, 10*time.Millisecond),
 	}
+	c.EncryptionKey = l.key(c.encryptionKeyText)
 	if c.AdminPassword != "" && len(c.AdminPassword) < 12 {
 		l.fail("ADMIN_PASSWORD", "must have at least 12 characters")
 	}
@@ -119,7 +121,7 @@ func Load(getenv func(string) string) (*Config, error) {
 
 // Secrets lists the values that must never appear in logs.
 func (c *Config) Secrets() []string {
-	return []string{c.ApifyToken, c.HCBClientSecret, c.AdminPassword, c.DatabaseURL}
+	return []string{c.ApifyToken, c.HCBClientSecret, c.AdminPassword, c.DatabaseURL, c.encryptionKeyText}
 }
 
 type loader struct {
@@ -230,8 +232,7 @@ func (l *loader) usd(key string, fallback int64) int64 {
 }
 
 // key accepts 32 bytes as base64 or hex.
-func (l *loader) key(name string) []byte {
-	v := l.required(name)
+func (l *loader) key(v string) []byte {
 	if v == "" {
 		return nil
 	}
@@ -241,6 +242,6 @@ func (l *loader) key(name string) []byte {
 	if b, err := base64.StdEncoding.DecodeString(v); err == nil && len(b) == 32 {
 		return b
 	}
-	l.fail(name, "must be 32 random bytes in base64 or hex (openssl rand -base64 32)")
+	l.fail("TOKEN_ENCRYPTION_KEY", "must be 32 random bytes in base64 or hex (openssl rand -base64 32)")
 	return nil
 }

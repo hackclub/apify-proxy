@@ -28,6 +28,15 @@ func (c *caller) wantAll(status int, paths []string) {
 
 func TestChangingAResultEndsSharedAccess(t *testing.T) {
 	for name, change := range map[string]func(a *caller, r fakeapify.Run){
+		"update run": func(a *caller, r fakeapify.Run) {
+			a.want(200, "PUT", "/v2/actor-runs/"+r.ID, `{"generalAccess":"RESTRICTED"}`)
+		},
+		"abort": func(a *caller, r fakeapify.Run) {
+			a.want(200, "POST", "/v2/actor-runs/"+r.ID+"/abort", "")
+		},
+		"queue write": func(a *caller, r fakeapify.Run) {
+			a.want(200, "PUT", "/v2/request-queues/"+r.Queue, `{"name":"example"}`)
+		},
 		"dataset write": func(a *caller, r fakeapify.Run) {
 			a.want(201, "POST", "/v2/datasets/"+r.Dataset+"/items", `[{"private":1}]`)
 		},

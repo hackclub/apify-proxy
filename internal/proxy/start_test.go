@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -85,16 +86,33 @@ func TestAsyncRunBelongsToItsCaller(t *testing.T) {
 // Clients wait for runs by polling lists, so these cannot lag behind.
 func TestListsShowTheCurrentStatus(t *testing.T) {
 	e := newEnv(t)
-	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: 20 * time.Millisecond} }
+	e.finishesAfter(-1)
 	a := e.caller("Alpha")
-	a.want(201, "POST", "/v2/acts/actPublic1/runs", "{}")
-	time.Sleep(40 * time.Millisecond)
+	id := a.want(201, "POST", "/v2/acts/actPublic1/runs", "{}").id(t)
+	e.fake.Finish(id, "SUCCEEDED", "0.01")
 	if items := a.want(200, "GET", "/v2/actor-runs?status=SUCCEEDED", "").items(t); len(items) != 1 {
 		t.Errorf("%v", items)
 	}
-	a.want(201, "POST", "/v2/acts/actPublic2/runs", "{}")
-	time.Sleep(40 * time.Millisecond)
+	id = a.want(201, "POST", "/v2/acts/actPublic2/runs", "{}").id(t)
+	e.fake.Finish(id, "SUCCEEDED", "0.01")
 	a.want(200, "GET", "/v2/acts/actPublic2/runs/last?status=SUCCEEDED", "")
+}
+
+func TestStartIgnoresUnusedRunOptions(t *testing.T) {
+	e := newEnv(t)
+	e.fake.AfterStart = func(w http.ResponseWriter, run *fakeapify.Run) bool {
+		data := run.JSON()
+		data["options"] = map[string]any{"maxTotalChargeUsd": "default"}
+		w.WriteHeader(http.StatusCreated)
+		if err := json.NewEncoder(w).Encode(map[string]any{"data": data}); err != nil {
+			t.Error(err)
+		}
+		return true
+	}
+	id := e.caller("Alpha").want(201, "POST", runs1, "{}").id(t)
+	if state, status := e.runState(id); state != "running" || status != "RUNNING" {
+		t.Errorf("run state = %s %s, want running RUNNING", state, status)
+	}
 }
 
 func TestWaitForFinish(t *testing.T) {

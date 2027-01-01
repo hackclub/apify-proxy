@@ -282,6 +282,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Content-Encoding") == "gzip" {
 		if zr, err := gzip.NewReader(strings.NewReader(string(body))); err == nil {
 			body, _ = io.ReadAll(zr)
+			_ = zr.Close()
 		}
 	}
 	s.mu.Lock()

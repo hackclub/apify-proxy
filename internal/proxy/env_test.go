@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -9,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/hackclub/apify-proxy/internal/apify"
@@ -17,24 +15,8 @@ import (
 	"github.com/hackclub/apify-proxy/internal/logx"
 	"github.com/hackclub/apify-proxy/internal/store"
 	"github.com/hackclub/apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/testlog"
 )
-
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
 
 // caller is one tenant in a test.
 type caller struct {
@@ -51,13 +33,13 @@ type env struct {
 	fake  *fakeapify.Server
 	h     *Handler
 	srv   *httptest.Server
-	logs  *syncBuffer
+	logs  *testlog.Buffer
 }
 
 func newEnv(t *testing.T, tweak ...func(*Options)) *env {
 	t.Helper()
 	t.Parallel()
-	e := &env{t: t, ctx: context.Background(), store: testdb.New(t), fake: fakeapify.New(t), logs: &syncBuffer{}}
+	e := &env{t: t, ctx: context.Background(), store: testdb.New(t), fake: fakeapify.New(t), logs: &testlog.Buffer{}}
 	client, err := apify.New(e.fake.URL, fakeapify.Token)
 	if err != nil {
 		t.Fatal(err)

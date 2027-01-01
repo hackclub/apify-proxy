@@ -229,8 +229,21 @@ func (s *Service) Invalidate(ctx context.Context, apifyRunID string) error {
 }
 
 // InvalidateStorage does the same for the run that has this default storage.
-func (s *Service) InvalidateStorage(ctx context.Context, id string) error {
-	return s.Store.InTx(ctx, func(tx pgx.Tx) error { return unshare(ctx, tx, "dataset_id = $1 OR store_id = $1", id) })
+func (s *Service) InvalidateStorage(ctx context.Context, kind, id string) error {
+	var which string
+	switch kind {
+	case policy.Dataset:
+		which = "dataset_id = $1"
+	case policy.KeyValueStore:
+		which = "store_id = $1"
+	case policy.RequestQueue:
+		// Look up the queue by its primary key. Only datasets and stores
+		// have indexes on the runs table.
+		which = "id = (SELECT run_id FROM resources WHERE kind = 'request-queue' AND id = $1)"
+	default:
+		return errors.New("unknown storage kind")
+	}
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error { return unshare(ctx, tx, which, id) })
 }
 
 func invalidate(ctx context.Context, tx pgx.Tx, apifyRunID string) error {

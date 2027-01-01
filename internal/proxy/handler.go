@@ -266,7 +266,7 @@ func (h *Handler) listActors(c *call) error {
 
 // --- Runs ---
 
-// ownRun resolves the run in the path and the caller's access to it.
+// resolveRun resolves the run in the path and the caller's access to it.
 func (h *Handler) resolveRun(c *call) (string, tenant.Access, error) {
 	if c.m.Run != "last" || (c.m.Actor == "" && c.m.Task == "") {
 		access, err := h.tenants.Run(c.ctx, c.id.AccountID, c.m.Run)
@@ -326,6 +326,12 @@ func (h *Handler) run(c *call) error {
 	if c.m.Write {
 		if err := requireOwner(access); err != nil {
 			return err
+		}
+		// Deletion and restarts invalidate after checking their preconditions.
+		if c.m.Kind == policy.RunUpdate || c.m.Kind == policy.RunAbort {
+			if err := h.Runs.Invalidate(c.ctx, id); err != nil {
+				return err
+			}
 		}
 	}
 	path := "/v2/actor-runs/" + url.PathEscape(id)
@@ -485,7 +491,7 @@ func (h *Handler) storage(c *call) error {
 				return err
 			}
 		}
-		if err := h.Runs.InvalidateStorage(c.ctx, id); err != nil {
+		if err := h.Runs.InvalidateStorage(c.ctx, c.m.Storage, id); err != nil {
 			return err
 		}
 	}

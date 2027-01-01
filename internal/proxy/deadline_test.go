@@ -132,7 +132,14 @@ func TestSyncDeadlineBehindAnotherStart(t *testing.T) {
 	a, b := e.caller("Alpha"), e.caller("Beta")
 	done := make(chan reply, 1)
 	go func() { r, _ := a.try("POST", runs1, "{}"); done <- r }()
-	time.Sleep(50 * time.Millisecond)
+	e.eventually("the upstream start", func() bool {
+		for _, req := range e.fake.Requests() {
+			if req.Method == "POST" && strings.HasSuffix(req.Path, "/runs") {
+				return true
+			}
+		}
+		return false
+	})
 	b.wantTimeout(sync1, "{}")
 	// Async starts have no such deadline.
 	if r := <-done; r.status != 201 {
@@ -157,7 +164,7 @@ func TestSyncWithinTheDeadline(t *testing.T) {
 	a, b, c := e.caller("Alpha"), e.caller("Beta"), e.caller("Gamma")
 	done := make(chan reply, 1)
 	go func() { r, _ := a.try("POST", sync1, "{}"); done <- r }()
-	time.Sleep(100 * time.Millisecond)
+	e.eventually("the first run", func() bool { return len(e.fake.Runs()) == 1 })
 	b.wantCache("HIT", sync1, "{}")
 	if r := <-done; r.status != 201 || r.cache() != "MISS" {
 		t.Errorf("%d %s", r.status, r.cache())

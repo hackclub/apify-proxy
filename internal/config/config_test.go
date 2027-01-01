@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,17 @@ func TestRejectsUnsafeValues(t *testing.T) {
 				t.Errorf("want an error naming %s, got %v", key, err)
 			}
 		})
+	}
+}
+
+func TestSecretsIncludeEncryptionKey(t *testing.T) {
+	m := valid()
+	c, err := load(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(c.Secrets(), m["TOKEN_ENCRYPTION_KEY"]) {
+		t.Error("encryption key missing from log redaction")
 	}
 }
 

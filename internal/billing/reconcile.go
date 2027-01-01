@@ -25,8 +25,8 @@ const (
 // open is a transfer with an unknown outcome.
 type open struct {
 	payment
-	id, account string
-	sent        time.Time
+	id   string
+	sent time.Time
 }
 
 // payment is what identifies a transfer at HCB.
@@ -87,12 +87,12 @@ func (b *Billing) Reconcile(ctx context.Context) error {
 }
 
 func (b *Billing) findLost(ctx context.Context) error {
-	rows, err := b.Store.Pool.Query(ctx, "SELECT id, account_id, from_org_id, to_org_id, token, amount_cents, sent_at FROM hcb_transfers WHERE state = 'unknown'")
+	rows, err := b.Store.Pool.Query(ctx, "SELECT id, from_org_id, to_org_id, token, amount_cents, sent_at FROM hcb_transfers WHERE state = 'unknown'")
 	if err != nil {
 		return err
 	}
 	lost, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (o open, err error) {
-		err = r.Scan(&o.id, &o.account, &o.from, &o.to, &o.token, &o.cents, &o.sent)
+		err = r.Scan(&o.id, &o.from, &o.to, &o.token, &o.cents, &o.sent)
 		return o, err
 	})
 	if err != nil {

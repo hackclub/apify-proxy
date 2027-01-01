@@ -15,6 +15,10 @@ const waiting1 = runs1 + "?waitForFinish=10"
 func (e *env) follow(a, b *caller, path string, first fakeapify.Outcome) reply {
 	e.t.Helper()
 	first.Delay = 400 * time.Millisecond
+	if path == runs1 {
+		// The async caller must see the run before it finishes.
+		first.Delay = -1
+	}
 	n := 0
 	e.fake.Change(func() {
 		e.fake.Plan = func(string, []byte) fakeapify.Outcome {
@@ -108,12 +112,21 @@ func TestFollowerNoticesAChangeWhileItWaits(t *testing.T) {
 	e := newEnv(t)
 	a, b := e.caller("Alpha"), e.caller("Beta")
 	done := make(chan reply, 1)
-	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: 500 * time.Millisecond} }
+	e.finishesAfter(-1)
 	a.wantCache("MISS", runs1, "{}")
 	run := e.upstream(0)
+	e.finishesAfter(0)
 	go func() { r, _ := b.try("POST", sync1, "{}"); done <- r }()
-	time.Sleep(200 * time.Millisecond)
+	e.eventually("the follower waiting for the run", func() bool {
+		for _, req := range e.fake.Requests() {
+			if req.Path == "/v2/actor-runs/"+run.ID && strings.Contains(req.Query, "waitForFinish=") {
+				return true
+			}
+		}
+		return false
+	})
 	a.want(201, "POST", "/v2/datasets/"+run.Dataset+"/items", `[{"private":1}]`)
+	e.fake.Finish(run.ID, "SUCCEEDED", "0.01")
 	if r := <-done; r.status != 201 || r.cache() != "MISS" || strings.Contains(r.body, "private") {
 		t.Errorf("%d %s %s", r.status, r.cache(), r.body)
 	}

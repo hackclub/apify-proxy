@@ -434,6 +434,7 @@ func (h *Handler) answerSync(c *call, run *apify.Run) error {
 	began := func() error { return nil }
 	if end, ok := c.ctx.Deadline(); ok {
 		late := time.AfterFunc(time.Until(end), func() { cancel(h.timedOut()) })
+		defer late.Stop()
 		began = func() error {
 			if !late.Stop() {
 				return h.timedOut()

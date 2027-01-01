@@ -58,6 +58,7 @@ func canonicalInput(header http.Header, body []byte, limit int64) ([]byte, bool)
 		if err != nil {
 			return nil, false
 		}
+		defer func() { _ = zr.Close() }()
 		r = zr
 	case "br":
 		r = brotli.NewReader(r)

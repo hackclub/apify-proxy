@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,26 +20,10 @@ import (
 	"github.com/hackclub/apify-proxy/internal/logx"
 	"github.com/hackclub/apify-proxy/internal/store"
 	"github.com/hackclub/apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/testlog"
 )
 
 const password = "admin-password-example"
-
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
 
 type env struct {
 	t     *testing.T
@@ -49,14 +32,14 @@ type env struct {
 	hcb   *fakehcb.Server
 	cfg   *config.Config
 	srv   *httptest.Server
-	logs  *syncBuffer
+	logs  *testlog.Buffer
 	stop  func()
 }
 
 func newEnv(t *testing.T, vars ...string) *env {
 	t.Helper()
 	t.Parallel()
-	e := &env{t: t, store: testdb.New(t), apify: fakeapify.New(t), hcb: fakehcb.New(t), logs: &syncBuffer{}}
+	e := &env{t: t, store: testdb.New(t), apify: fakeapify.New(t), hcb: fakehcb.New(t), logs: &testlog.Buffer{}}
 	settings := map[string]string{
 		"DATABASE_URL": "postgres://unused.example.com/x", "PUBLIC_URL": "https://proxy.example.com", "APIFY_TOKEN": fakeapify.Token,
 		"APIFY_BASE_URL": e.apify.URL, "HCB_BASE_URL": e.hcb.URL, "HCB_CLIENT_ID": fakehcb.ClientID, "HCB_CLIENT_SECRET": fakehcb.ClientSecret,

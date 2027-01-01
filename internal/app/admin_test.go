@@ -203,6 +203,16 @@ func TestTransfersThroughTheAdmin(t *testing.T) {
 	e.admin(200, "DELETE", "/connections/"+str(conns[0]["id"]), "")
 }
 
+func TestLinkRequiresCompleteSettings(t *testing.T) {
+	e := newEnv(t, "BILLING_ENABLED", "false", "HCB_CLIENT_SECRET", "")
+	r := e.send("POST", "/admin/api/connections/link", `{"purpose":"ledger"}`, func(r *http.Request) {
+		r.SetBasicAuth("operator", password)
+	})
+	if r.status != http.StatusConflict {
+		t.Errorf("link status = %d, want 409", r.status)
+	}
+}
+
 func TestOAuthCallbackErrors(t *testing.T) {
 	e := newEnv(t)
 	for _, q := range []string{"", "?state=forged&code=x", "?error=access_denied&state=%3Cscript%3E"} {

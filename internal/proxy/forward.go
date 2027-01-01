@@ -106,8 +106,7 @@ func writeUpstreamError(w http.ResponseWriter, ctx context.Context, log *slog.Lo
 		w.WriteHeader(statusClientClosed)
 		return
 	}
-	if tooBig, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		_ = tooBig
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		writeError(w, http.StatusRequestEntityTooLarge, "request-too-large", "The request body is too large.")
 		return
 	}

@@ -254,8 +254,8 @@ func decode(r *http.Request, out any) error {
 }
 
 func (s *server) link(r *http.Request, p billing.Purpose, account string) (any, error) {
-	if s.Billing.HCB.ClientID == "" || s.Billing.ParentOrg == "" {
-		return nil, &problem{http.StatusConflict, "HCB_CLIENT_ID, HCB_CLIENT_SECRET and HCB_PARENT_ORG_ID are not set"}
+	if s.Billing.HCB.ClientID == "" || s.Billing.HCB.ClientSecret == "" || s.Billing.ParentOrg == "" {
+		return nil, &problem{http.StatusConflict, "Set HCB_CLIENT_ID, HCB_CLIENT_SECRET and HCB_PARENT_ORG_ID before linking HCB."}
 	}
 	u, err := s.Billing.StartLink(r.Context(), p, account)
 	return object{"url": u}, err
