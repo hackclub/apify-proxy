@@ -247,8 +247,22 @@ func (s *Service) ResolveCost(ctx context.Context, apifyRunID string, cost int64
 
 // CheckDue reads every due run upstream: to see whether it ended, to record
 // its cost, and to stop it when it costs more than it may. Several workers can
-// run at once.
+// run at once. Runs that those runs have started are found here too, and
+// checked at once.
 func (s *Service) CheckDue(ctx context.Context) (int, error) {
+	total, err := s.checkDue(ctx)
+	if err != nil {
+		return total, err
+	}
+	// The checks come first, because a slow list must not hold them up.
+	if err := s.findChildren(ctx); err != nil && ctx.Err() == nil {
+		s.Log.Warn("the look for child runs is not complete; it will be repeated", "err", err)
+	}
+	n, err := s.checkDue(ctx)
+	return total + n, err
+}
+
+func (s *Service) checkDue(ctx context.Context) (int, error) {
 	total := 0
 	for ctx.Err() == nil {
 		rows, err := s.Store.Pool.Query(ctx, `UPDATE runs SET check_at = now() + make_interval(secs => $1) WHERE id IN (
@@ -261,22 +275,11 @@ func (s *Service) CheckDue(ctx context.Context) (int, error) {
 		if err != nil {
 			return total, err
 		}
-		work := make(chan string)
-		var wg sync.WaitGroup
-		for range min(checkWorkers, len(ids)) {
-			wg.Go(func() {
-				for id := range work {
-					if err := s.check(ctx, id); err != nil {
-						s.Log.Warn("run check failed; it will be tried again", "apify_run", id, "err", err)
-					}
-				}
-			})
-		}
-		for _, id := range ids {
-			work <- id
-		}
-		close(work)
-		wg.Wait()
+		each(ids, func(id string) {
+			if err := s.check(ctx, id); err != nil {
+				s.Log.Warn("run check failed; it will be tried again", "apify_run", id, "err", err)
+			}
+		})
 		if total += len(ids); len(ids) < checkBatch {
 			break
 		}
@@ -302,7 +305,11 @@ func (s *Service) check(ctx context.Context, id string) error {
 	}
 	cost, err := run.CostMicros()
 	if err != nil {
-		return nil // costs of running runs are best effort
+		// Costs of running runs are best effort. An unknown one is not zero, so
+		// the run needs more left than what it was seen to cost.
+		if err := s.Store.Pool.QueryRow(ctx, "SELECT greatest(observed_micros, cost_micros) + 1 FROM runs WHERE apify_run_id = $1", id).Scan(&cost); err != nil {
+			return err
+		}
 	}
 	limit, ok, err := s.costLimit(ctx, id)
 	if err != nil || !ok || cost <= limit {
@@ -339,6 +346,14 @@ func (s *Service) costLimit(ctx context.Context, id string) (int64, bool, error)
 			return 0, false, err
 		}
 		limit = budget - spent
+	}
+	// A run and those that it started share its limit.
+	shared, limited, err := runLeft(ctx, s.Store.Pool, row)
+	if err != nil {
+		return 0, false, err
+	}
+	if limited {
+		limit = min(limit, shared)
 	}
 	// Runs without a reservation can use up what a limited key had left for
 	// the ones that have one.

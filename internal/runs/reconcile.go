@@ -69,24 +69,14 @@ func (s *Service) Reconcile(ctx context.Context) error {
 // parents come before the runs they started. A run that is missing from it can
 // free a reservation, so a list with anything odd in it is an error.
 func (s *Service) scan(ctx context.Context, since time.Time) error {
-	limit := s.listPage
-	if limit == 0 {
-		limit = defaultListPage
-	}
 	var errs []error
 	incomplete := func() error { return errors.Join(errIncomplete, errors.Join(errs...)) }
 	seen := map[string]bool{}
 	total := 0
 	for range maxListPages {
-		var list struct {
-			Items  *[]apify.Run `json:"items"`
-			Count  *int         `json:"count"`
-			Offset *int         `json:"offset"`
-			Total  *int         `json:"total"`
-		}
 		offset := len(seen)
-		q := url.Values{"startedAfter": {since.UTC().Format("2006-01-02T15:04:05.000Z")}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(offset)}}
-		if err := s.Client.JSON(ctx, http.MethodGet, "/v2/actor-runs", q, &list); err != nil {
+		list, err := s.list(ctx, since, offset, false)
+		if err != nil {
 			return err
 		}
 		if list.Items == nil || *list.Items == nil || list.Count == nil || list.Offset == nil || list.Total == nil {
@@ -106,13 +96,7 @@ func (s *Service) scan(ctx context.Context, since time.Time) error {
 			}
 			ids[i], seen[r.ID] = r.ID, true
 		}
-		rows, err := s.Store.Pool.Query(ctx, `SELECT id FROM unnest($1::text[]) WITH ORDINALITY AS t(id, n)
-			WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.apify_run_id = t.id)
-			  AND NOT EXISTS (SELECT 1 FROM unattributed_runs u WHERE u.apify_run_id = t.id) ORDER BY n`, ids)
-		if err != nil {
-			return err
-		}
-		unknown, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		unknown, err := s.unknown(ctx, ids)
 		if err != nil {
 			return err
 		}
@@ -130,6 +114,40 @@ func (s *Service) scan(ctx context.Context, since time.Time) error {
 		}
 	}
 	return incomplete()
+}
+
+// runList is a page of the upstream list. Nil means that a field is missing.
+type runList struct {
+	Items  *[]apify.Run `json:"items"`
+	Count  *int         `json:"count"`
+	Offset *int         `json:"offset"`
+	Total  *int         `json:"total"`
+}
+
+// list reads one page of the upstream runs since a moment.
+func (s *Service) list(ctx context.Context, since time.Time, offset int, newestFirst bool) (runList, error) {
+	limit := s.listPage
+	if limit == 0 {
+		limit = defaultListPage
+	}
+	q := url.Values{"startedAfter": {since.UTC().Format("2006-01-02T15:04:05.000Z")}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(offset)}}
+	if newestFirst {
+		q.Set("desc", "1")
+	}
+	var list runList
+	err := s.Client.JSON(ctx, http.MethodGet, "/v2/actor-runs", q, &list)
+	return list, err
+}
+
+// unknown returns those of some upstream runs that were never looked at.
+func (s *Service) unknown(ctx context.Context, ids []string) ([]string, error) {
+	rows, err := s.Store.Pool.Query(ctx, `SELECT id FROM unnest($1::text[]) WITH ORDINALITY AS t(id, n)
+		WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.apify_run_id = t.id)
+		  AND NOT EXISTS (SELECT 1 FROM unattributed_runs u WHERE u.apify_run_id = t.id) ORDER BY n`, ids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // identify finds out who pays for an unknown upstream run.
@@ -181,9 +199,28 @@ const insertAdopted = `INSERT INTO runs (account_id, api_key_id, apify_run_id, a
 	SELECT account_id, api_key_id, apify_run_id, actor_id, nullif(parent_run_id, ''), 'running', started_at, coalesce(cost_micros, 0), now(), payer_org_id FROM adopted
 	ON CONFLICT (apify_run_id) DO NOTHING`
 
+// lockAdoption makes adoptions wait for each other. They would otherwise lock
+// the same runs in a different order, or miss a parent that another one is
+// adopting. It comes before the lock on an account.
+func lockAdoption(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('adopt child runs'))")
+	return err
+}
+
 // adoptChildren gives open runs to the account that owns their parent run,
 // level by level.
 func adoptChildren(ctx context.Context, tx pgx.Tx) error {
+	if err := lockAdoption(ctx, tx); err != nil {
+		return err
+	}
+	// Starts that check a budget see all of the new runs or wait for them, and
+	// the organization of the parent must not change in between.
+	tag, err := tx.Exec(ctx, `SELECT 1 FROM accounts WHERE id IN (SELECT coalesce(a.pool_id, a.id) FROM unattributed_runs u
+			JOIN runs r ON r.apify_run_id = u.parent_run_id JOIN accounts a ON a.id = r.account_id WHERE u.resolved_at IS NULL AND u.parent_run_id <> '')
+		ORDER BY id FOR NO KEY UPDATE`)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
 	for {
 		tag, err := tx.Exec(ctx, `WITH adopted AS (
 			UPDATE unattributed_runs u SET resolved_at = now(), resolution = 'assigned' FROM runs r
@@ -198,6 +235,9 @@ func adoptChildren(ctx context.Context, tx pgx.Tx) error {
 // Assign bills an unattributed run, and the runs it started, to an account.
 func (s *Service) Assign(ctx context.Context, apifyRunID, account string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		if err := lockAdoption(ctx, tx); err != nil {
+			return err
+		}
 		// The organization must not change in between.
 		if _, err := store.LockAccount(ctx, tx, account); err != nil {
 			return err

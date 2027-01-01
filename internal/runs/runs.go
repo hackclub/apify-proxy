@@ -412,11 +412,11 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 			return err
 		}
 		var reserved, known int64
-		var again, bills bool
+		var open, again, bills bool
 		// The cost of a run from an earlier month counts for this one from now
 		// on, so it has to fit too.
-		err = tx.QueryRow(ctx, `SELECT reserved_micros, greatest(observed_micros, cost_micros), state = 'finished' OR counted_at < date_trunc('month', now(), 'UTC'), `+billable+`
-			FROM runs WHERE id = $1 FOR UPDATE`, row).Scan(&reserved, &known, &again, &bills)
+		err = tx.QueryRow(ctx, `SELECT reserved_micros, greatest(observed_micros, cost_micros), state <> 'finished', state = 'finished' OR counted_at < date_trunc('month', now(), 'UTC'), `+billable+`
+			FROM runs WHERE id = $1 FOR UPDATE`, row).Scan(&reserved, &known, &open, &again, &bills)
 		if err != nil {
 			return err
 		}
@@ -434,6 +434,11 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 		if !limited {
 			left = math.MaxInt64
 		}
+		// A run that is still going shares its limit with those it started.
+		shared, sharing, err := runLeft(ctx, tx, row)
+		if err != nil {
+			return err
+		}
 		month := b.month - others
 		if again && reserved == 0 {
 			// A run that another run started never had a limit of its own.
@@ -448,7 +453,7 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 			return ErrOverLimit
 		case need > left:
 			return ErrKeyLimit
-		case reserved > 0 && known >= reserved:
+		case reserved > 0 && known >= reserved, open && sharing && known >= shared:
 			return ErrRunLimit
 		case again && reserved-known > b.run:
 			return ErrRunLimit

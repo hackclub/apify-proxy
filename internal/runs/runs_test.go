@@ -119,6 +119,7 @@ func (e *env) age(d time.Duration) {
 	e.exec(`UPDATE runs SET started_at = started_at - $1::interval, finished_at = finished_at - $1::interval,
 		created_at = created_at - $1::interval, check_at = check_at - $1::interval, reopened_at = reopened_at - $1::interval`, d)
 	e.exec("UPDATE reconcile_cursor SET covered_until = covered_until - $1::interval", d)
+	e.exec("UPDATE child_scan SET covered_until = covered_until - $1::interval, next_at = next_at - $1::interval", d)
 }
 
 func (e *env) check() {

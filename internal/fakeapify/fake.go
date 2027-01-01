@@ -436,6 +436,9 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, seg []string) {
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	all := s.Runs()
 	q := r.URL.Query()
+	if q.Get("desc") == "1" {
+		slices.Reverse(all)
+	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	after, _ := time.Parse(time.RFC3339Nano, q.Get("startedAfter"))
