@@ -577,6 +577,13 @@ func (h *Handler) storage(c *call) error {
 	// Names and run-relative paths become the storage ID that was checked, so
 	// upstream cannot resolve them differently.
 	path := "/v2/" + c.m.Storage + "s/" + url.PathEscape(id) + c.m.Rest
+	if c.m.Storage == policy.KeyValueStore && c.m.Rest == "/keys" && access != tenant.Owner {
+		b, err := h.fetch(c, http.MethodGet, path, c.query, nil)
+		if err != nil {
+			return err
+		}
+		return h.writeEdited(c, b, redactKeys)
+	}
 	if c.m.Rest != "" || (c.r.Method == http.MethodGet && access == tenant.Owner) {
 		return h.forward(c, path)
 	}
@@ -613,6 +620,27 @@ func redactStorage(m map[string]any) {
 	for _, k := range []string{"urlSigningSecretKey", "itemsPublicUrl", "keysPublicUrl", "recordsPublicUrl", "generalAccess"} {
 		delete(m, k)
 	}
+}
+
+// redactKeys removes the signed URL of each record from a list of keys. What is
+// not such a list is dropped.
+func redactKeys(m map[string]any) {
+	if m["items"] == nil {
+		return
+	}
+	all, ok := m["items"].([]any)
+	if !ok {
+		delete(m, "items")
+		return
+	}
+	items := []any{}
+	for _, v := range all {
+		if v, ok := v.(map[string]any); ok {
+			delete(v, "recordPublicUrl")
+			items = append(items, v)
+		}
+	}
+	m["items"] = items
 }
 
 func (h *Handler) listStorages(c *call) error {
