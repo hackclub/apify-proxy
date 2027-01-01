@@ -26,6 +26,7 @@ type Identity struct {
 	KeyID       string
 	AccountID   string
 	AccountName string
+	Suspended   bool
 	// CacheTTLSeconds is the key's override, or else the account's.
 	CacheTTLSeconds *int64
 }
@@ -76,11 +77,11 @@ func (s *Store) Authenticate(ctx context.Context, plain string) (*Identity, erro
 	var id Identity
 	var stale bool
 	err := s.Pool.QueryRow(ctx, `
-		SELECT k.id, a.id, a.name, coalesce(k.cache_ttl_seconds, a.cache_ttl_seconds),
+		SELECT k.id, a.id, a.name, a.status = 'suspended', coalesce(k.cache_ttl_seconds, a.cache_ttl_seconds),
 		       k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute'
 		FROM api_keys k JOIN accounts a ON a.id = k.account_id
 		WHERE k.key_hash = $1 AND k.revoked_at IS NULL`, secret.HashAPIKey(plain)).
-		Scan(&id.KeyID, &id.AccountID, &id.AccountName, &id.CacheTTLSeconds, &stale)
+		Scan(&id.KeyID, &id.AccountID, &id.AccountName, &id.Suspended, &id.CacheTTLSeconds, &stale)
 	if err != nil {
 		return nil, Translate(err)
 	}

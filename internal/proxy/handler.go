@@ -1,0 +1,724 @@
+// Package proxy is the tenant-facing side of the service: it authenticates
+// each request, applies the route policy and ownership rules, and forwards it.
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"apify-proxy/internal/apify"
+	"apify-proxy/internal/auth"
+	"apify-proxy/internal/logx"
+	"apify-proxy/internal/policy"
+	"apify-proxy/internal/store"
+	"apify-proxy/internal/tenant"
+)
+
+// Options configures a Handler.
+type Options struct {
+	Store        *store.Store
+	Client       *apify.Client
+	Log          *slog.Logger
+	MaxBodyBytes int64
+}
+
+// Handler serves /v2.
+type Handler struct {
+	Options
+	tenants *tenant.Tenants
+	fwd     *forwarder
+}
+
+// New returns a Handler.
+func New(o Options) *Handler {
+	return &Handler{Options: o, tenants: &tenant.Tenants{Store: o.Store}, fwd: newForwarder(o.Client, o.Log)}
+}
+
+// call is one authenticated, allowed request.
+type call struct {
+	w     http.ResponseWriter
+	r     *http.Request
+	ctx   context.Context
+	id    *store.Identity
+	m     policy.Match
+	query string // without the caller's token
+}
+
+// failure is an error with a ready answer for the caller.
+type failure struct {
+	status        int
+	kind, message string
+}
+
+func (f *failure) Error() string { return f.kind }
+
+func fail(status int, kind, message string) error { return &failure{status, kind, message} }
+
+var errHidden = fail(http.StatusNotFound, "record-not-found", "The requested record was not found.")
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-Encoding, Cache-Control, User-Agent, X-Apify-Request-Origin")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err := h.serve(w, r); err != nil {
+		h.answerError(w, r.Context(), err)
+	}
+}
+
+// answerError turns any error into a response. Unexpected errors deny the
+// request without details.
+func (h *Handler) answerError(w http.ResponseWriter, ctx context.Context, err error) {
+	if f, ok := errors.AsType[*failure](err); ok {
+		writeError(w, f.status, f.kind, f.message)
+		return
+	}
+	if ue, ok := errors.AsType[*apify.Error](err); ok {
+		writeBuffered(w, &buffered{status: ue.Status, header: ue.Header, body: ue.Body})
+		return
+	}
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		writeUpstreamError(w, ctx, h.Log, ue)
+		return
+	}
+	if ctx.Err() != nil {
+		w.WriteHeader(statusClientClosed)
+		return
+	}
+	h.Log.Error("request failed", "err", err)
+	writeError(w, http.StatusServiceUnavailable, "proxy-unavailable", "The proxy could not process the request. Try again later.")
+}
+
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request) error {
+	key, query, err := auth.Credential(r)
+	switch {
+	case errors.Is(err, auth.ErrNoCredential):
+		return fail(http.StatusUnauthorized, "token-not-provided", "Send your proxy API key as Authorization: Bearer <key>.")
+	case errors.Is(err, auth.ErrMethodOverride):
+		return fail(http.StatusBadRequest, "method-override-not-allowed", "The method query parameter is not supported. Send the real HTTP method.")
+	case err != nil:
+		return fail(http.StatusBadRequest, "invalid-query", "The query string is malformed.")
+	}
+	id, err := h.Store.Authenticate(r.Context(), key)
+	if errors.Is(err, store.ErrNotFound) {
+		return fail(http.StatusUnauthorized, "user-or-token-not-found", "The API key is not valid.")
+	}
+	if err != nil {
+		return err
+	}
+	logx.SetAccount(r.Context(), id.AccountID)
+	m, ok := policy.Classify(r.Method, r.URL.EscapedPath())
+	if !ok {
+		return fail(http.StatusForbidden, "operation-not-allowed", "This proxy does not support this operation.")
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, h.MaxBodyBytes)
+	c := &call{w: w, r: r, ctx: r.Context(), id: id, m: m, query: query}
+	switch m.Kind {
+	case policy.Public:
+		return h.forward(c, r.URL.EscapedPath())
+	case policy.UserMe:
+		return h.userMe(c)
+	case policy.ActorList:
+		return h.listActors(c)
+	case policy.ActorRead:
+		if _, err := h.actor(c, m.Actor); err != nil {
+			return err
+		}
+		return h.forward(c, r.URL.EscapedPath())
+	case policy.TaskList:
+		return h.listTasks(c)
+	case policy.TaskRead:
+		return h.readTask(c)
+	case policy.RunList:
+		return h.listRuns(c)
+	case policy.StartRun, policy.RunSync, policy.RunSyncItems:
+		return h.startRun(c)
+	case policy.RunRead, policy.RunUpdate, policy.RunDelete, policy.RunAbort, policy.RunMetamorph, policy.RunReboot, policy.RunResurrect, policy.RunLog:
+		return h.run(c)
+	case policy.StorageList:
+		return h.listStorages(c)
+	case policy.StorageCreate:
+		return h.createStorage(c)
+	case policy.Storage:
+		return h.storage(c)
+	}
+	return fail(http.StatusForbidden, "operation-not-allowed", "This proxy does not support this operation.")
+}
+
+func (h *Handler) forward(c *call, path string) error {
+	h.fwd.forward(c.w, c.r, path, c.query)
+	return nil
+}
+
+// active refuses operations that cost money while the account is suspended.
+func (c *call) active() error {
+	if c.id.Suspended {
+		return fail(http.StatusPaymentRequired, "account-suspended", "This account is suspended. Contact the proxy operator.")
+	}
+	return nil
+}
+
+// --- Actors and tasks ---
+
+// actor resolves an Actor that the caller may use. A private Actor of the
+// shared account looks missing unless the operator granted it.
+func (h *Handler) actor(c *call, ident string) (*apify.Actor, error) {
+	a, err := h.Client.Actor(c.ctx, ident)
+	if err != nil {
+		return nil, err
+	}
+	if !a.IsPublic {
+		ok, err := h.tenants.Granted(c.ctx, c.id.AccountID, tenant.GrantActor, a.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errHidden
+		}
+	}
+	return a, nil
+}
+
+func (h *Handler) task(c *call, ident string) (*apify.Task, error) {
+	t, err := h.Client.Task(c.ctx, ident)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := h.tenants.Granted(c.ctx, c.id.AccountID, tenant.GrantTask, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errHidden
+	}
+	return t, nil
+}
+
+func (h *Handler) readTask(c *call) error {
+	t, err := h.task(c, c.m.Task)
+	if err != nil {
+		return err
+	}
+	b, err := h.fetch(c, http.MethodGet, "/v2/actor-tasks/"+url.PathEscape(t.ID), c.query, nil)
+	if err != nil {
+		return err
+	}
+	// The saved input can hold the operator's credentials.
+	return h.writeEdited(c, b, func(m map[string]any) { delete(m, "input") })
+}
+
+func (h *Handler) listTasks(c *call) error {
+	ids, err := h.tenants.GrantedIDs(c.ctx, c.id.AccountID, tenant.GrantTask)
+	if err != nil {
+		return err
+	}
+	return writeList(c, ids, func(id string) (any, error) {
+		t, err := h.Client.Task(c.ctx, id)
+		if apify.IsStatus(err, http.StatusNotFound) {
+			return nil, nil
+		}
+		return t, err
+	})
+}
+
+func (h *Handler) listActors(c *call) error {
+	ids, err := h.tenants.ActorIDs(c.ctx, c.id.AccountID)
+	if err != nil {
+		return err
+	}
+	return writeList(c, ids, func(id string) (any, error) {
+		a, err := h.Client.Actor(c.ctx, id)
+		if apify.IsStatus(err, http.StatusNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"id": a.ID, "name": a.Name, "username": a.Username}, nil
+	})
+}
+
+// --- Runs ---
+
+// ownRun resolves the run in the path and the caller's access to it.
+func (h *Handler) resolveRun(c *call) (string, tenant.Access, error) {
+	if c.m.Run != "last" || (c.m.Actor == "" && c.m.Task == "") {
+		access, err := h.tenants.Run(c.ctx, c.id.AccountID, c.m.Run)
+		if err != nil {
+			return "", tenant.None, err
+		}
+		if access == tenant.None {
+			return "", access, errHidden
+		}
+		return c.m.Run, access, nil
+	}
+	var actorID, taskID string
+	if c.m.Actor != "" {
+		a, err := h.actor(c, c.m.Actor)
+		if err != nil {
+			return "", tenant.None, err
+		}
+		actorID = a.ID
+	} else {
+		t, err := h.task(c, c.m.Task)
+		if err != nil {
+			return "", tenant.None, err
+		}
+		taskID = t.ID
+	}
+	q, _ := url.ParseQuery(c.query)
+	status, origin := q.Get("status"), q.Get("origin")
+	// These only choose the run. Below it they could mean something else.
+	c.query = dropParams(c.query, "status", "origin")
+	id, err := h.tenants.LastRun(c.ctx, c.id.AccountID, actorID, taskID, status, origin)
+	if err != nil {
+		return "", tenant.None, err
+	}
+	if id == "" {
+		return "", tenant.None, errHidden
+	}
+	return id, tenant.Owner, nil
+}
+
+func requireOwner(access tenant.Access) error {
+	if access != tenant.Owner {
+		return fail(http.StatusForbidden, "insufficient-permissions", "You have read-only access because this result came from the shared cache.")
+	}
+	return nil
+}
+
+func (h *Handler) run(c *call) error {
+	id, access, err := h.resolveRun(c)
+	if err != nil {
+		return err
+	}
+	if c.m.Write {
+		if err := requireOwner(access); err != nil {
+			return err
+		}
+	}
+	path := "/v2/actor-runs/" + url.PathEscape(id)
+	switch c.m.Kind {
+	case policy.RunLog:
+		return h.forward(c, path+"/log")
+	case policy.RunRead:
+		b, err := h.fetch(c, http.MethodGet, path, c.query, nil)
+		if err != nil {
+			return err
+		}
+		return h.writeRun(c, b, access)
+	case policy.RunAbort:
+		return h.forward(c, path+"/abort")
+	case policy.RunMetamorph:
+		return h.forward(c, path+"/metamorph")
+	case policy.RunReboot:
+		return h.forward(c, path+"/reboot")
+	case policy.RunResurrect:
+		return h.forward(c, path+"/resurrect")
+	default:
+		return h.forward(c, path)
+	}
+}
+
+// writeRun sends a run object. A reader who does not own the run sees neither
+// the owner's client details nor costs, since a cached result is free.
+func (h *Handler) writeRun(c *call, b *buffered, access tenant.Access) error {
+	if access == tenant.Owner || b.status/100 != 2 {
+		writeBuffered(c.w, b)
+		return nil
+	}
+	return h.writeEdited(c, b, redactRun)
+}
+
+func redactRun(m map[string]any) {
+	for _, k := range []string{"usage", "usageUsd", "containerUrl", "consoleUrl", "generalAccess"} {
+		delete(m, k)
+	}
+	m["usageTotalUsd"] = 0
+	origin := any("API")
+	if meta, ok := m["meta"].(map[string]any); ok && meta["origin"] != nil {
+		origin = meta["origin"]
+	}
+	m["meta"] = map[string]any{"origin": origin}
+}
+
+func (h *Handler) listRuns(c *call) error {
+	q, _ := url.ParseQuery(c.query)
+	page, err := parsePage(q)
+	if err != nil {
+		return err
+	}
+	var f tenant.RunFilter
+	if c.m.Actor != "" {
+		a, err := h.actor(c, c.m.Actor)
+		if err != nil {
+			return err
+		}
+		f.ActorID = a.ID
+	}
+	if c.m.Task != "" {
+		t, err := h.task(c, c.m.Task)
+		if err != nil {
+			return err
+		}
+		f.TaskID = t.ID
+	}
+	for _, v := range q["status"] {
+		for s := range strings.SplitSeq(v, ",") {
+			if s != "" {
+				f.Statuses = append(f.Statuses, s)
+			}
+		}
+	}
+	for name, dst := range map[string]**time.Time{"startedAfter": &f.After, "startedBefore": &f.Before} {
+		if v := q.Get(name); v != "" {
+			t, err := time.Parse(time.RFC3339Nano, v)
+			if err != nil {
+				return fail(http.StatusBadRequest, "invalid-value", name+" must be an ISO 8601 date and time.")
+			}
+			*dst = &t
+		}
+	}
+	items, total, err := h.tenants.Runs(c.ctx, c.id.AccountID, f, page)
+	if err != nil {
+		return err
+	}
+	writePage(c.w, page, total, items)
+	return nil
+}
+
+// --- Storages ---
+
+func (h *Handler) storage(c *call) error {
+	ident := c.m.StorageID
+	if ident == "" {
+		runID, _, err := h.resolveRun(c)
+		if err != nil {
+			return err
+		}
+		if ident, err = h.tenants.RunStorage(c.ctx, runID, c.m.Storage); err != nil {
+			return err
+		}
+	}
+	id, access, err := h.tenants.Storage(c.ctx, c.id.AccountID, c.m.Storage, ident)
+	if err != nil {
+		return err
+	}
+	if access == tenant.None {
+		return errHidden
+	}
+	if c.m.Write {
+		if err := requireOwner(access); err != nil {
+			return err
+		}
+		if c.r.Method != http.MethodDelete {
+			if err := c.active(); err != nil {
+				return err
+			}
+		}
+	}
+	// Names and run-relative paths become the storage ID that was checked, so
+	// upstream cannot resolve them differently.
+	path := "/v2/" + c.m.Storage + "s/" + url.PathEscape(id) + c.m.Rest
+	if c.m.Rest != "" || (c.r.Method == http.MethodGet && access == tenant.Owner) {
+		return h.forward(c, path)
+	}
+	body, err := c.body()
+	if err != nil {
+		return err
+	}
+	b, err := h.fetch(c, c.r.Method, path, c.query, body)
+	if err != nil {
+		return err
+	}
+	if b.status/100 == 2 {
+		switch c.r.Method {
+		case http.MethodDelete:
+			if err := h.tenants.RemoveStorage(c.ctx, c.m.Storage, id); err != nil {
+				return err
+			}
+		case http.MethodPut:
+			var s storageInfo
+			if err := apify.DecodeData(b.body, &s); err == nil {
+				if err := h.tenants.RenameStorage(c.ctx, c.m.Storage, id, s.Name); err != nil {
+					return err
+				}
+			}
+		default:
+			return h.writeEdited(c, b, redactStorage)
+		}
+	}
+	writeBuffered(c.w, b)
+	return nil
+}
+
+func redactStorage(m map[string]any) {
+	for _, k := range []string{"urlSigningSecretKey", "itemsPublicUrl", "keysPublicUrl", "recordsPublicUrl", "generalAccess"} {
+		delete(m, k)
+	}
+}
+
+type storageInfo struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	CreatedAt *time.Time `json:"createdAt"`
+}
+
+func (h *Handler) createStorage(c *call) error {
+	if err := c.active(); err != nil {
+		return err
+	}
+	body, err := c.body()
+	if err != nil {
+		return err
+	}
+	b, err := h.fetch(c, http.MethodPost, "/v2/"+c.m.Storage+"s", c.query, body)
+	if err != nil {
+		return err
+	}
+	if b.status/100 != 2 {
+		writeBuffered(c.w, b)
+		return nil
+	}
+	var s storageInfo
+	if err := apify.DecodeData(b.body, &s); err != nil {
+		return err
+	}
+	taken := fail(http.StatusConflict, "storage-name-not-available", "This storage name is not available. Choose another name.")
+	_, access, err := h.tenants.Storage(c.ctx, c.id.AccountID, c.m.Storage, s.ID)
+	if err != nil {
+		return err
+	}
+	// Creating a storage with an existing name returns that storage. One that
+	// is older than this request and has no recorded owner belongs to the
+	// shared account or to someone else.
+	if access != tenant.Owner && !s.isNew(b.header) {
+		return taken
+	}
+	snapshot := map[string]any{"id": s.ID, "name": s.Name, "createdAt": s.CreatedAt}
+	if s.Name == "" {
+		snapshot["name"] = nil
+	}
+	err = tenant.AddStorage(c.ctx, h.Store.Pool, c.id.AccountID, c.m.Storage, s.ID, s.Name, nil, snapshot)
+	if errors.Is(err, tenant.ErrForeign) || errors.Is(err, store.ErrConflict) {
+		return taken
+	}
+	if err != nil {
+		return err
+	}
+	writeBuffered(c.w, b)
+	return nil
+}
+
+// isNew compares two upstream clocks: the creation time and the Date header.
+func (s *storageInfo) isNew(h http.Header) bool {
+	now, err := http.ParseTime(h.Get("Date"))
+	return err == nil && s.CreatedAt != nil && now.Sub(*s.CreatedAt) < 10*time.Second
+}
+
+func (h *Handler) listStorages(c *call) error {
+	q, _ := url.ParseQuery(c.query)
+	page, err := parsePage(q)
+	if err != nil {
+		return err
+	}
+	items, total, err := h.tenants.Storages(c.ctx, c.id.AccountID, c.m.Storage, truthy(q.Get("unnamed")), page)
+	if err != nil {
+		return err
+	}
+	writePage(c.w, page, total, items)
+	return nil
+}
+
+// --- Identity ---
+
+func (h *Handler) userMe(c *call) error {
+	username := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			return r
+		case r >= 'A' && r <= 'Z':
+			return r + 'a' - 'A'
+		}
+		return '-'
+	}, c.id.AccountName)
+	writeJSON(c.w, http.StatusOK, map[string]any{"data": map[string]any{
+		"id": c.id.AccountID, "username": username, "profile": map[string]any{"name": c.id.AccountName},
+	}})
+	return nil
+}
+
+// --- Plumbing ---
+
+type buffered struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+// maxObject bounds the JSON objects that the proxy reads on the way through.
+const maxObject = 16 << 20
+
+// body reads the whole request body.
+func (c *call) body() ([]byte, error) {
+	b, err := io.ReadAll(c.r.Body)
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return nil, fail(http.StatusRequestEntityTooLarge, "request-too-large", "The request body is too large.")
+	}
+	if err != nil {
+		return nil, fail(http.StatusBadRequest, "invalid-request", "The request body could not be read.")
+	}
+	return b, nil
+}
+
+// fetch makes an upstream request for the caller and reads the whole answer.
+func (h *Handler) fetch(c *call, method, path, query string, body []byte) (*buffered, error) {
+	header := upstreamHeader(c.r.Header)
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return nil, fail(http.StatusBadRequest, "invalid-query", "The query string is malformed.")
+	}
+	return h.exchange(c.ctx, method, path, values, header, body)
+}
+
+func (h *Handler) exchange(ctx context.Context, method, path string, query url.Values, header http.Header, body []byte) (*buffered, error) {
+	resp, err := h.Client.Do(ctx, method, path, query, header, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	out, err := apify.ReadAll(resp.Body, maxObject)
+	if err != nil {
+		return nil, &url.Error{Op: method, URL: path, Err: err}
+	}
+	return &buffered{status: resp.StatusCode, header: resp.Header, body: out}, nil
+}
+
+// upstreamHeader prepares client headers for a request the proxy builds.
+func upstreamHeader(in http.Header) http.Header {
+	h := cleanHeader(in)
+	for _, k := range []string{"Accept-Encoding", "Content-Length", "Connection", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding",
+		"Proxy-Authorization", "Proxy-Connection", "Expect", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+		"If-None-Match", "If-Modified-Since", "Range", "Cache-Control", "Pragma"} {
+		h.Del(k)
+	}
+	return h
+}
+
+func writeBuffered(w http.ResponseWriter, b *buffered) {
+	h := w.Header()
+	maps.Copy(h, b.header.Clone())
+	for _, k := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Trailer", "Upgrade", "Set-Cookie", "Content-Length", "Date"} {
+		h.Del(k)
+	}
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body)
+}
+
+// writeEdited changes the data object before sending it. If the object cannot
+// be read, nothing is sent, since it may hold what the edit should remove.
+func (h *Handler) writeEdited(c *call, b *buffered, edit func(map[string]any)) error {
+	if b.status/100 != 2 {
+		writeBuffered(c.w, b)
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(b.body))
+	dec.UseNumber()
+	var v map[string]any
+	if err := dec.Decode(&v); err != nil {
+		return errors.New("upstream returned an unreadable object")
+	}
+	data, ok := v["data"].(map[string]any)
+	if !ok {
+		return errors.New("upstream returned an object without data")
+	}
+	edit(data)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b.header.Del("Etag")
+	writeBuffered(c.w, &buffered{status: b.status, header: b.header, body: out})
+	return nil
+}
+
+func dropParams(raw string, names ...string) string {
+	var kept []string
+	for part := range strings.SplitSeq(raw, "&") {
+		name, _, _ := strings.Cut(part, "=")
+		decoded, err := url.QueryUnescape(name)
+		drop := err != nil || part == ""
+		for _, n := range names {
+			drop = drop || decoded == n
+		}
+		if !drop {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "&")
+}
+
+func truthy(s string) bool { return s == "1" || strings.EqualFold(s, "true") }
+
+const maxPage = 1000
+
+func parsePage(q url.Values) (tenant.Page, error) {
+	p := tenant.Page{Limit: maxPage, Desc: truthy(q.Get("desc"))}
+	for name, dst := range map[string]*int{"offset": &p.Offset, "limit": &p.Limit} {
+		if v := q.Get(name); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 || n > 1_000_000_000 {
+				return p, fail(http.StatusBadRequest, "invalid-value", name+" must be a whole number that is not negative.")
+			}
+			*dst = n
+		}
+	}
+	if p.Limit == 0 || p.Limit > maxPage {
+		p.Limit = maxPage
+	}
+	return p, nil
+}
+
+func writePage[T any](w http.ResponseWriter, p tenant.Page, total int, items []T) {
+	if items == nil {
+		items = []T{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+		"total": total, "offset": p.Offset, "limit": p.Limit, "count": len(items), "desc": p.Desc, "items": items,
+	}})
+}
+
+// writeList pages through IDs and describes the ones on the page.
+func writeList(c *call, ids []string, describe func(string) (any, error)) error {
+	q, _ := url.ParseQuery(c.query)
+	page, err := parsePage(q)
+	if err != nil {
+		return err
+	}
+	var items []any
+	for _, id := range ids[min(page.Offset, len(ids)):min(page.Offset+page.Limit, len(ids))] {
+		v, err := describe(id)
+		if err != nil {
+			return err
+		}
+		if v != nil {
+			items = append(items, v)
+		}
+	}
+	writePage(c.w, page, len(ids), items)
+	return nil
+}

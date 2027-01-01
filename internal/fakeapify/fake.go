@@ -1,0 +1,492 @@
+// Package fakeapify is an in-memory imitation of the upstream API for tests.
+// It behaves like one shared account: it knows nothing about proxy tenants.
+package fakeapify
+
+import (
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Token is the only credential the fake accepts.
+const Token = "upstream-token-example"
+
+// Outcome says how a run ends.
+type Outcome struct {
+	Status string // default SUCCEEDED
+	Items  string // JSON array, default one item
+	Output string // the OUTPUT record, optional
+	Cost   string // usageTotalUsd, default 0.01; "missing" omits it
+	// Delay is how long the run lasts. Negative means until Finish is called.
+	Delay time.Duration
+}
+
+// Run is one upstream run.
+type Run struct {
+	ID, ActID, TaskID, Status, Cost, UserAgent, Parent string
+	Dataset, Store, Queue                              string
+	Started                                            time.Time
+	Finished                                           *time.Time
+	MaxCharge                                          string
+	Query                                              string
+	Body                                               []byte
+	outcome                                            Outcome
+}
+
+// Storage is one upstream storage.
+type Storage struct {
+	Kind, ID, Name string
+	Created        time.Time
+	Items          string
+	Records        map[string]string
+}
+
+// Request is one request the fake received.
+type Request struct{ Method, Path, Query, Auth string }
+
+// Server is the fake.
+type Server struct {
+	*httptest.Server
+	mu       sync.Mutex
+	n        int
+	runs     map[string]*Run
+	storages map[string]*Storage
+	requests []Request
+
+	// Plan chooses the outcome of a new run.
+	Plan func(actor string, body []byte) Outcome
+	// Intercept runs first. Returning true means it answered.
+	Intercept func(w http.ResponseWriter, r *http.Request) bool
+	// AfterStart runs once a run exists but before the answer. Returning true
+	// means it answered, which imitates an answer lost on the way.
+	AfterStart func(w http.ResponseWriter, run *Run) bool
+}
+
+// Actors known to the fake: ID to attributes.
+var actors = map[string]map[string]any{
+	"actPublic1":  {"id": "actPublic1", "name": "scraper", "username": "example", "isPublic": true, "actorPermissionLevel": "LIMITED_PERMISSIONS"},
+	"actPublic2":  {"id": "actPublic2", "name": "crawler", "username": "example", "isPublic": true, "actorPermissionLevel": "LIMITED_PERMISSIONS"},
+	"actFull":     {"id": "actFull", "name": "full", "username": "example", "isPublic": true, "actorPermissionLevel": "FULL_PERMISSIONS"},
+	"actPrivate1": {"id": "actPrivate1", "name": "private", "username": "shared", "isPublic": false, "actorPermissionLevel": "LIMITED_PERMISSIONS"},
+}
+
+// New starts a fake that stops with the test.
+func New(t testing.TB) *Server {
+	s := &Server{runs: map[string]*Run{}, storages: map[string]*Storage{}}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *Server) id(prefix string) string {
+	s.n++
+	return fmt.Sprintf("%s%06d", prefix, s.n)
+}
+
+// Requests returns what was received so far.
+func (s *Server) Requests() []Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Request(nil), s.requests...)
+}
+
+// Runs returns copies of all runs in start order.
+func (s *Server) Runs() []Run {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Run
+	for _, r := range s.runs {
+		s.tick(r)
+		out = append(out, *r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// Start creates a run directly, as another user of the shared account would.
+func (s *Server) Start(actor, parent, cost string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.start(actor, "", nil, "", Outcome{Cost: cost})
+	r.Parent = parent
+	return r.ID
+}
+
+// Finish ends a run now.
+func (s *Server) Finish(id, status, cost string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.runs[id]
+	now := time.Now().UTC()
+	r.Status, r.Finished, r.Cost = status, &now, cost
+}
+
+// SetCost changes the reported cost of a run.
+func (s *Server) SetCost(id, cost string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.runs[id].Cost = cost
+}
+
+// Forget deletes a run.
+func (s *Server) Forget(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.runs, id)
+}
+
+// AddStorage creates a storage outside the proxy.
+func (s *Server) AddStorage(kind, name string, created time.Time) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.storage(kind, name, created).ID
+}
+
+// DeleteStorage removes a storage, as retention would.
+func (s *Server) DeleteStorage(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.storages, id)
+}
+
+func (s *Server) storage(kind, name string, created time.Time) *Storage {
+	st := &Storage{Kind: kind, ID: s.id("st"), Name: name, Created: created.UTC(), Items: "[]", Records: map[string]string{}}
+	s.storages[st.ID] = st
+	return st
+}
+
+func (s *Server) start(actor, task string, body []byte, userAgent string, o Outcome) *Run {
+	if o.Status == "" {
+		o.Status = "SUCCEEDED"
+	}
+	if o.Items == "" {
+		o.Items = `[{"title":"Example"}]`
+	}
+	if o.Cost == "" {
+		o.Cost = "0.01"
+	}
+	now := time.Now().UTC()
+	r := &Run{ID: s.id("run"), ActID: actor, TaskID: task, Status: "RUNNING", Cost: "0", UserAgent: userAgent, Started: now, Body: body, outcome: o}
+	d, kv, q := s.storage("dataset", "", now), s.storage("key-value-store", "", now), s.storage("request-queue", "", now)
+	d.Items = o.Items
+	kv.Records["INPUT"] = string(body)
+	if o.Output != "" {
+		kv.Records["OUTPUT"] = o.Output
+	}
+	r.Dataset, r.Store, r.Queue = d.ID, kv.ID, q.ID
+	s.runs[r.ID] = r
+	return r
+}
+
+// tick ends a run whose time has come.
+func (s *Server) tick(r *Run) {
+	if r.Finished == nil && r.outcome.Delay >= 0 && time.Since(r.Started) >= r.outcome.Delay {
+		end := r.Started.Add(r.outcome.Delay)
+		r.Status, r.Finished, r.Cost = r.outcome.Status, &end, r.outcome.Cost
+	}
+}
+
+// JSON renders a run like the upstream API.
+func (r *Run) JSON() map[string]any {
+	m := map[string]any{
+		"id": r.ID, "actId": r.ActID, "userId": "sharedUser", "status": r.Status, "startedAt": r.Started, "finishedAt": r.Finished,
+		"buildId": "build1", "buildNumber": "1.0.1", "containerUrl": "https://container.example.com",
+		"meta":             map[string]any{"origin": "API", "clientIp": "192.0.2.10", "userAgent": r.UserAgent},
+		"options":          map[string]any{"maxTotalChargeUsd": json.RawMessage(orNull(r.MaxCharge))},
+		"defaultDatasetId": r.Dataset, "defaultKeyValueStoreId": r.Store, "defaultRequestQueueId": r.Queue,
+	}
+	if r.Parent != "" {
+		m["meta"].(map[string]any)["actorRunId"] = r.Parent
+	}
+	if r.TaskID != "" {
+		m["actorTaskId"] = r.TaskID
+	}
+	if r.Cost != "missing" {
+		m["usageTotalUsd"] = json.RawMessage(r.Cost)
+		m["usageUsd"] = map[string]any{"ACTOR_COMPUTE_UNITS": json.RawMessage(r.Cost)}
+	}
+	return m
+}
+
+func orNull(s string) string {
+	if s == "" {
+		return "null"
+	}
+	return s
+}
+
+func data(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": v})
+}
+
+// Fail writes an upstream-shaped error.
+func Fail(w http.ResponseWriter, status int, kind string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `{"error":{"type":%q,"message":"example"}}`, kind)
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		if zr, err := gzip.NewReader(strings.NewReader(string(body))); err == nil {
+			body, _ = io.ReadAll(zr)
+		}
+	}
+	s.mu.Lock()
+	s.requests = append(s.requests, Request{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("Authorization")})
+	intercept := s.Intercept
+	s.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer "+Token {
+		Fail(w, 401, "user-or-token-not-found")
+		return
+	}
+	if intercept != nil && intercept(w, r) {
+		return
+	}
+	seg := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	seg = append(seg, "", "", "", "", "")
+	switch seg[1] {
+	case "store":
+		data(w, 200, map[string]any{"items": []any{}})
+	case "users":
+		data(w, 200, map[string]any{"id": "sharedUser", "email": "shared@example.com", "proxy": map[string]any{"password": "proxy-password-example"}})
+	case "actors", "acts":
+		s.actor(w, r, seg, body)
+	case "actor-tasks":
+		s.task(w, r, seg, body)
+	case "actor-runs":
+		s.run(w, r, seg)
+	case "logs":
+		_, _ = io.WriteString(w, "log of "+seg[2])
+	case "datasets", "key-value-stores", "request-queues":
+		s.storageHTTP(w, r, seg, body)
+	default:
+		Fail(w, 404, "page-not-found")
+	}
+}
+
+func findActor(ident string) map[string]any {
+	for id, a := range actors {
+		if ident == id || ident == a["username"].(string)+"~"+a["name"].(string) {
+			return a
+		}
+	}
+	return nil
+}
+
+func (s *Server) actor(w http.ResponseWriter, r *http.Request, seg []string, body []byte) {
+	if seg[2] == "" {
+		data(w, 200, map[string]any{"items": []any{actors["actPrivate1"]}})
+		return
+	}
+	a := findActor(seg[2])
+	if a == nil {
+		Fail(w, 404, "record-not-found")
+		return
+	}
+	if seg[3] == "runs" && r.Method == "POST" {
+		s.startHTTP(w, r, a["id"].(string), "", body)
+		return
+	}
+	data(w, 200, a)
+}
+
+func (s *Server) task(w http.ResponseWriter, r *http.Request, seg []string, body []byte) {
+	if seg[2] != "task1" && seg[2] != "shared~saved" {
+		Fail(w, 404, "record-not-found")
+		return
+	}
+	if seg[3] == "runs" && r.Method == "POST" {
+		s.startHTTP(w, r, "actPublic1", "task1", body)
+		return
+	}
+	data(w, 200, map[string]any{"id": "task1", "actId": "actPublic1", "name": "saved", "modifiedAt": "2026-01-01T00:00:00.000Z"})
+}
+
+func (s *Server) startHTTP(w http.ResponseWriter, r *http.Request, actor, task string, body []byte) {
+	o := Outcome{}
+	if s.Plan != nil {
+		o = s.Plan(actor, body)
+	}
+	s.mu.Lock()
+	run := s.start(actor, task, body, r.UserAgent(), o)
+	run.MaxCharge = r.URL.Query().Get("maxTotalChargeUsd")
+	run.Query = r.URL.RawQuery
+	after := s.AfterStart
+	js := run.JSON()
+	s.mu.Unlock()
+	if after != nil && after(w, run) {
+		return
+	}
+	w.Header().Set("Location", s.URL+"/v2/actor-runs/"+run.ID)
+	data(w, 201, js)
+}
+
+func (s *Server) run(w http.ResponseWriter, r *http.Request, seg []string) {
+	if seg[2] == "" {
+		s.listRuns(w, r)
+		return
+	}
+	wait, _ := strconv.Atoi(r.URL.Query().Get("waitForFinish"))
+	deadline := time.Now().Add(time.Duration(wait) * time.Second)
+	for {
+		s.mu.Lock()
+		run := s.runs[seg[2]]
+		if run == nil {
+			s.mu.Unlock()
+			Fail(w, 404, "record-not-found")
+			return
+		}
+		s.tick(run)
+		if seg[3] == "log" {
+			s.mu.Unlock()
+			_, _ = io.WriteString(w, "log of "+seg[2])
+			return
+		}
+		if r.Method == "DELETE" {
+			delete(s.runs, run.ID)
+			s.mu.Unlock()
+			w.WriteHeader(204)
+			return
+		}
+		switch seg[3] {
+		case "abort":
+			if run.Finished == nil {
+				now := time.Now().UTC()
+				run.Status, run.Finished = "ABORTED", &now
+			}
+		case "resurrect", "reboot", "metamorph":
+			run.Status, run.Finished = "RUNNING", nil
+			run.outcome.Delay = -1
+			if v := r.URL.Query().Get("maxTotalChargeUsd"); v != "" {
+				run.MaxCharge = v
+			}
+		}
+		js, done := run.JSON(), run.Finished != nil
+		s.mu.Unlock()
+		if done || seg[3] != "" || time.Now().After(deadline) || r.Context().Err() != nil {
+			data(w, 200, js)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
+	all := s.Runs()
+	q := r.URL.Query()
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	after, _ := time.Parse(time.RFC3339Nano, q.Get("startedAfter"))
+	var items []any
+	total := 0
+	for _, run := range all {
+		if run.Started.Before(after) {
+			continue
+		}
+		total++
+		if total <= offset || (limit > 0 && len(items) >= limit) {
+			continue
+		}
+		js := run.JSON()
+		js["meta"] = map[string]any{"origin": "API"} // lists leave the rest out
+		items = append(items, js)
+	}
+	data(w, 200, map[string]any{"total": total, "offset": offset, "limit": limit, "count": len(items), "items": items})
+}
+
+func (s *Server) storageHTTP(w http.ResponseWriter, r *http.Request, seg []string, body []byte) {
+	kind := strings.TrimSuffix(seg[1], "s")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	describe := func(st *Storage) map[string]any {
+		m := map[string]any{"id": st.ID, "userId": "sharedUser", "createdAt": st.Created, "itemCount": 1, "urlSigningSecretKey": "signing-secret-example"}
+		if st.Name != "" {
+			m["name"] = st.Name
+		}
+		return m
+	}
+	if seg[2] == "" {
+		name := r.URL.Query().Get("name")
+		for _, st := range s.storages {
+			if name != "" && st.Kind == kind && st.Name == name {
+				data(w, 201, describe(st))
+				return
+			}
+		}
+		data(w, 201, describe(s.storage(kind, name, time.Now())))
+		return
+	}
+	st := s.storages[seg[2]]
+	if st == nil || st.Kind != kind {
+		Fail(w, 404, "record-not-found")
+		return
+	}
+	switch {
+	case seg[3] == "" && r.Method == "DELETE":
+		delete(s.storages, st.ID)
+		w.WriteHeader(204)
+	case seg[3] == "" && r.Method == "PUT":
+		var in struct {
+			Name *string `json:"name"`
+		}
+		_ = json.Unmarshal(body, &in)
+		if in.Name != nil {
+			st.Name = *in.Name
+		}
+		data(w, 200, describe(st))
+	case seg[3] == "":
+		data(w, 200, describe(st))
+	case seg[3] == "items" && r.Method == "POST":
+		st.Items = string(body)
+		data(w, 201, map[string]any{})
+	case seg[3] == "items":
+		var items []json.RawMessage
+		_ = json.Unmarshal([]byte(st.Items), &items)
+		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n < len(items) {
+			items = items[:n]
+		}
+		w.Header().Set("X-Apify-Pagination-Count", strconv.Itoa(len(items)))
+		if r.URL.Query().Get("format") == "csv" {
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			_, _ = io.WriteString(w, "title\nExample\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if items == nil {
+			items = []json.RawMessage{}
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	case seg[3] == "records" && seg[4] != "":
+		switch r.Method {
+		case "PUT", "POST":
+			st.Records[seg[4]] = string(body)
+			w.WriteHeader(201)
+		case "DELETE":
+			delete(st.Records, seg[4])
+			w.WriteHeader(204)
+		default:
+			v, ok := st.Records[seg[4]]
+			if !ok {
+				Fail(w, 404, "record-not-found")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = io.WriteString(w, v)
+		}
+	default:
+		data(w, 200, map[string]any{"items": []any{}})
+	}
+}
