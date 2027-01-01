@@ -300,16 +300,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.requests = append(s.requests, Request{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("Authorization")})
 	intercept, two := s.Intercept, s.TwoTokens
 	s.mu.Unlock()
-	want, other := Token, ""
-	if two {
-		other = RunToken
-		if StartsRun(r.Method, r.URL.Path) {
-			want, other = other, want
-		}
+	want, other := Token, RunToken
+	if two && StartsRun(r.Method, r.URL.Path) {
+		want, other = other, want
 	}
-	switch token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); {
-	case token == want:
-	case token != "" && token == other:
+	switch auth := r.Header.Get("Authorization"); {
+	case auth == "Bearer "+want:
+	case two && auth == "Bearer "+other:
 		Fail(w, 403, "insufficient-permissions")
 		return
 	default:

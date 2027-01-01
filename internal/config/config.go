@@ -165,11 +165,7 @@ func Load(getenv func(string) string) (*Config, error) {
 
 // Secrets lists the values that must never appear in logs.
 func (c *Config) Secrets() []string {
-	secrets := []string{c.ApifyToken, c.HCBClientSecret, c.AdminPassword, c.DatabaseURL, c.encryptionKeyText}
-	if c.ApifyRunToken != "" {
-		secrets = append(secrets, c.ApifyRunToken)
-	}
-	return secrets
+	return []string{c.ApifyToken, c.ApifyRunToken, c.HCBClientSecret, c.AdminPassword, c.DatabaseURL, c.encryptionKeyText}
 }
 
 type loader struct {
@@ -196,7 +192,7 @@ func (l *loader) token(key string) string {
 	v := l.get(key)
 	for _, r := range v {
 		if r <= ' ' || r > '~' {
-			l.fail(key, "must be one token, without spaces or quotation marks")
+			l.fail(key, "must be one token of ASCII characters, without spaces")
 			return ""
 		}
 	}
