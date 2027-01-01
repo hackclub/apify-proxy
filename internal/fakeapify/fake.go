@@ -346,7 +346,58 @@ func (s *Server) actor(w http.ResponseWriter, r *http.Request, seg []string, bod
 		s.startHTTP(w, r, a["id"].(string), "", body)
 		return
 	}
-	data(w, 200, s.withMemory(a, "defaultRunOptions"))
+	switch strings.Join(seg[3:6], "/") {
+	case "//":
+		data(w, 200, s.withMemory(actorDetails(a), "defaultRunOptions"))
+	case "builds/default/":
+		data(w, 200, defaultBuild(a))
+	case "builds/default/openapi.json":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(w, OpenAPI)
+	default:
+		data(w, 200, a)
+	}
+}
+
+// OpenAPI is the definition of every build. Unlike other answers it has no
+// "data" object.
+const OpenAPI = `{"openapi":"3.0.1","info":{"title":"Example","version":"1.0","x-build-id":"build1"},"paths":{},"components":{"schemas":{"inputSchema":{"type":"object","properties":{"versions":{"type":"array"},"envVars":{"type":"array"}}}}}}`
+
+// version has everything that Apify documents for a version. Each setting that
+// only the Actor's developer should see contains "version-secret".
+func version() map[string]any {
+	return map[string]any{
+		"versionNumber": "1.0", "sourceType": "SOURCE_FILES", "buildTag": "latest", "applyEnvVarsToBuild": true,
+		"envVars":     []any{map[string]any{"name": "API_KEY", "value": "version-secret-env", "isSecret": false}, map[string]any{"name": "HIDDEN", "isSecret": true, "valueHash": "version-secret-hash"}},
+		"sourceFiles": []any{map[string]any{"name": "src/main.js", "format": "TEXT", "content": "version-secret-source"}, map[string]any{"name": "src", "folder": true}},
+		"gitRepoUrl":  "https://version-secret-git@git.example.com/actor", "gitHubGistUrl": "https://gist.example.com/version-secret-gist",
+		"tarballUrl": "https://files.example.com/actor.zip?signature=version-secret-tarball", "actorPath": "actors/version-secret-path",
+		"githubWebhookId": 1, "gitlabWebhookId": 2, "bitbucketWebhookId": "version-secret-webhook",
+	}
+}
+
+func actorDetails(a map[string]any) map[string]any {
+	m := maps.Clone(a)
+	maps.Copy(m, map[string]any{
+		"userId": "sharedUser", "title": "Example <Actor>", "description": "An example", "createdAt": "2026-01-01T00:00:00.000Z", "modifiedAt": "2026-01-02T00:00:00.000Z",
+		"stats": map[string]any{"totalRuns": json.RawMessage("9007199254740993")}, "versions": []any{version(), map[string]any{"versionNumber": "0.1", "sourceType": nil, "buildTag": nil}},
+		"defaultRunOptions": map[string]any{"build": "latest", "timeoutSecs": 60}, "exampleRunInput": map[string]any{"body": "{}", "contentType": "application/json"},
+		"taggedBuilds": map[string]any{"latest": map[string]any{"buildId": "build1", "buildNumber": "1.0.1"}}, "pricingInfos": []any{map[string]any{"pricingModel": "FREE"}},
+		"actorStandby": map[string]any{"isEnabled": false}, "readmeSummary": "An example", "isDeprecated": false, "categories": []any{"AI"},
+	})
+	return m
+}
+
+func defaultBuild(a map[string]any) map[string]any {
+	return map[string]any{
+		"id": "build1", "actId": a["id"], "userId": "sharedUser", "status": "SUCCEEDED", "buildNumber": "1.0.1", "startedAt": "2026-01-01T00:00:00.000Z", "finishedAt": "2026-01-01T00:01:00.000Z",
+		"meta": map[string]any{"origin": "WEB"}, "inputSchema": "{}", "readme": "# Example", "actVersion": version(),
+		"actorDefinition": map[string]any{
+			"actorSpecification": 1, "name": a["name"], "version": "1.0", "buildTag": "latest", "environmentVariables": map[string]any{"API_KEY": "version-secret-definition"},
+			"dockerfile": "./Dockerfile", "readme": "# Example", "input": map[string]any{"type": "object", "properties": map[string]any{"envVars": map[string]any{"type": "array"}}},
+			"storages": map[string]any{"dataset": map[string]any{"actorSpecification": 1}}, "minMemoryMbytes": 256, "webServerSchema": map[string]any{"openapi": "3.0.1"}, "webServerMcpPath": "/mcp",
+		},
+	}
 }
 
 // withMemory adds the options of an Actor or a task, if it has any.

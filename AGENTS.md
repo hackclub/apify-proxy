@@ -27,6 +27,7 @@
 - **Detached work goes through `grace`**, so that stopping stays within its limit. Record outcomes with `grace.Record`.
 - **Changing a run ends its sharing.** Call `runs.Service.Invalidate` or `InvalidateStorage` before forwarding a change. Reopening and resurrecting a run already do this in their transactions.
 - **Ownership comes from the database.** When it cannot answer, deny. New upstream operations are denied until `policy` lists them.
+- **Versions of Actors stay private.** Their routes are denied, and `proxy.publicVersion` lists the only fields of a version that any answer may have. An answer with a version goes through `writeEdited`, never `forward`.
 - **A name proves nothing.** Apify returns the existing storage to everybody who creates its name. Record a named storage only under a `tenant.Claim`, after a lookup found the name absent, and only if the storage is not older than that lookup. In doubt answer 409.
 - **Money is `int64` micro-USD.** No floats. A missing cost is unknown, not zero.
 - **A key's limit is checked like the account's**, in the same transaction and under the same lock. Starts, restarts, child runs and the meter all go through `runs.keyLeft`. Continuing a run (`runs.Service.Reopen`, `Resurrect`) needs room in the key's, the monthly and the run's limit, and is refused before anything is sent or its sharing ends. Decide with the limits that `runs.lockBudget` read under the lock, never with those from the sign-in.

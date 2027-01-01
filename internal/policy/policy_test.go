@@ -76,6 +76,10 @@ func TestClassifyFields(t *testing.T) {
 		want         Match
 	}{
 		{"POST", "/v2/acts/example~scraper/runs", Match{Kind: StartRun, Actor: "example~scraper"}},
+		{"GET", "/v2/acts/a1", Match{Kind: ActorRead, Actor: "a1"}},
+		{"GET", "/v2/acts/a1/builds/default", Match{Kind: ActorBuild, Actor: "a1"}},
+		{"GET", "/v2/acts/a1/builds/default/openapi.json", Match{Kind: ActorInput, Actor: "a1"}},
+		{"POST", "/v2/acts/a1/validate-input", Match{Kind: ActorInput, Actor: "a1"}},
 		{"GET", "/v2/actors/a1/run-sync", Match{Kind: RunSync, Actor: "a1"}},
 		{"POST", "/v2/actor-tasks/t1/run-sync-get-dataset-items", Match{Kind: RunSyncItems, Task: "t1"}},
 		{"GET", "/v2/actors/a1/runs/last/dataset/items", Match{Kind: Storage, Actor: "a1", Run: "last", Storage: Dataset, Rest: "/items"}},

@@ -14,7 +14,9 @@ type Kind int
 const (
 	Public Kind = iota + 1 // the same for every caller
 	ActorList
-	ActorRead // details of one Actor
+	ActorRead  // details of one Actor
+	ActorBuild // the default build of one Actor
+	ActorInput // what one Actor takes as input
 	TaskList
 	TaskRead
 	RunList
@@ -108,9 +110,9 @@ func build() []route {
 
 	add("GET /v2/actors", Match{Kind: ActorList})
 	add("GET /v2/actors/{actor}", Match{Kind: ActorRead})
-	add("GET /v2/actors/{actor}/builds/default", Match{Kind: ActorRead})
-	add("GET /v2/actors/{actor}/builds/{build}/openapi.json", Match{Kind: ActorRead})
-	add("POST /v2/actors/{actor}/validate-input", Match{Kind: ActorRead})
+	add("GET /v2/actors/{actor}/builds/default", Match{Kind: ActorBuild})
+	add("GET /v2/actors/{actor}/builds/{build}/openapi.json", Match{Kind: ActorInput})
+	add("POST /v2/actors/{actor}/validate-input", Match{Kind: ActorInput})
 	add("GET /v2/actor-tasks", Match{Kind: TaskList})
 	add("GET /v2/actor-tasks/{task}", Match{Kind: TaskRead})
 

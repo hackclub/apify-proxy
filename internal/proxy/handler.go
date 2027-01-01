@@ -151,6 +151,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) error {
 	case policy.ActorList:
 		return h.listActors(c)
 	case policy.ActorRead:
+		return h.readActor(c, "", redactActor)
+	case policy.ActorBuild:
+		return h.readActor(c, "/builds/default", redactBuild)
+	case policy.ActorInput:
 		if _, err := h.actor(c, m.Actor); err != nil {
 			return err
 		}
@@ -207,6 +211,66 @@ func (h *Handler) actor(c *call, ident string) (*apify.Actor, error) {
 		}
 	}
 	return a, nil
+}
+
+// readActor sends the details of an Actor, or what is at rest below it, without
+// the settings of its versions. The routes of the versions are denied too.
+func (h *Handler) readActor(c *call, rest string, edit func(map[string]any)) error {
+	a, err := h.actor(c, c.m.Actor)
+	if err != nil {
+		return err
+	}
+	b, err := h.fetch(c, http.MethodGet, "/v2/actors/"+url.PathEscape(a.ID)+rest, c.query, nil)
+	if err != nil {
+		return err
+	}
+	return h.writeEdited(c, b, edit)
+}
+
+// redactActor replaces the versions. What is not a list of them is dropped.
+func redactActor(m map[string]any) {
+	if m["versions"] == nil {
+		return
+	}
+	all, ok := m["versions"].([]any)
+	if !ok {
+		delete(m, "versions")
+		return
+	}
+	versions := []any{}
+	for _, v := range all {
+		if v, ok := v.(map[string]any); ok {
+			versions = append(versions, publicVersion(v))
+		}
+	}
+	m["versions"] = versions
+}
+
+// redactBuild removes the same from a build. It has a copy of its version, and
+// the Actor's definition can set environment variables as well.
+func redactBuild(m map[string]any) {
+	if v, ok := m["actVersion"].(map[string]any); ok {
+		m["actVersion"] = publicVersion(v)
+	} else if m["actVersion"] != nil {
+		delete(m, "actVersion")
+	}
+	if d, ok := m["actorDefinition"].(map[string]any); ok {
+		delete(d, "environmentVariables")
+	} else if m["actorDefinition"] != nil {
+		delete(m, "actorDefinition")
+	}
+}
+
+// publicVersion keeps what names a version. Everything else is a setting: its
+// environment variables, its source, and URLs that can hold credentials.
+func publicVersion(v map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, k := range []string{"versionNumber", "sourceType", "buildTag"} {
+		if value, ok := v[k]; ok {
+			out[k] = value
+		}
+	}
+	return out
 }
 
 func (h *Handler) task(c *call, ident string) (*apify.Task, error) {
