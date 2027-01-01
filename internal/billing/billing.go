@@ -145,6 +145,9 @@ func (b *Billing) charge(ctx context.Context, account string, manual bool) (stri
 	if err != nil {
 		return "", err
 	}
+	if org.Is(b.ParentOrg) {
+		return stateUnlinked, nil // it would pay itself
+	}
 	// Check the connection first. A broken one is no failed transfer.
 	if _, err := b.accessToken(ctx, connection, ""); err != nil {
 		return "", err
@@ -235,7 +238,7 @@ func (b *Billing) record(ctx context.Context, t *transfer, sent *hcb.Transfer, e
 		return StateCompleted, b.complete(ctx, t.id, sent)
 	case errors.Is(err, errReconnect):
 		return StateFailed, b.fail(ctx, t, err.Error(), "The HCB connection stopped working. Connect it again, then retry.")
-	case !hcb.NotExecuted(err):
+	case !errors.Is(err, errNoToken) && !hcb.NotExecuted(err):
 		log.Error("transfer outcome is unknown; it will not be sent again", "err", err)
 		return StateUnknown, b.unknown(ctx, t.id, fmt.Sprint(err), "")
 	}

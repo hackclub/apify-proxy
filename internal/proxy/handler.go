@@ -296,6 +296,11 @@ func (h *Handler) resolveRun(c *call) (string, tenant.Access, error) {
 	status, origin := q.Get("status"), q.Get("origin")
 	// These only choose the run. Below it they could mean something else.
 	c.query = dropParams(c.query, "status", "origin")
+	if status != "" {
+		if err := h.Runs.Refresh(c.ctx, c.id.AccountID); err != nil {
+			return "", tenant.None, err
+		}
+	}
 	id, err := h.tenants.LastRun(c.ctx, c.id.AccountID, actorID, taskID, status, origin)
 	if err != nil {
 		return "", tenant.None, err
@@ -439,6 +444,9 @@ func (h *Handler) listRuns(c *call) error {
 			}
 			*dst = &t
 		}
+	}
+	if err := h.Runs.Refresh(c.ctx, c.id.AccountID); err != nil {
+		return err
 	}
 	items, total, err := h.tenants.Runs(c.ctx, c.id.AccountID, f, page)
 	if err != nil {

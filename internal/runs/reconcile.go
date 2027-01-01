@@ -3,6 +3,7 @@ package runs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -71,16 +72,24 @@ func (s *Service) scan(ctx context.Context, since time.Time) error {
 	if limit == 0 {
 		limit = defaultListPage
 	}
+	var errs []error
 	for page := range maxListPages {
 		var list struct {
-			Items []apify.Run `json:"items"`
+			Items *[]apify.Run `json:"items"`
+			Count *int         `json:"count"`
 		}
 		q := url.Values{"startedAfter": {since.UTC().Format("2006-01-02T15:04:05.000Z")}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(page * limit)}}
 		if err := s.Client.JSON(ctx, http.MethodGet, "/v2/actor-runs", q, &list); err != nil {
 			return err
 		}
-		ids := make([]string, len(list.Items))
-		for i, r := range list.Items {
+		// A run that is missing here can free a reservation, so an odd answer
+		// must not pass for an empty list.
+		if list.Items == nil || *list.Items == nil || (list.Count != nil && *list.Count != len(*list.Items)) {
+			return errors.Join(errIncomplete, errors.Join(errs...))
+		}
+		items := *list.Items
+		ids := make([]string, len(items))
+		for i, r := range items {
 			ids[i] = r.ID
 		}
 		rows, err := s.Store.Pool.Query(ctx, `SELECT id FROM unnest($1::text[]) WITH ORDINALITY AS t(id, n)
@@ -94,12 +103,13 @@ func (s *Service) scan(ctx context.Context, since time.Time) error {
 			return err
 		}
 		for _, id := range unknown {
+			// One unreadable run must not hide the others.
 			if err := s.identify(ctx, id); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("run %s: %w", id, err))
 			}
 		}
-		if len(list.Items) < limit {
-			return nil
+		if len(items) < limit {
+			return errors.Join(errs...)
 		}
 	}
 	return errIncomplete
@@ -119,9 +129,11 @@ func (s *Service) identify(ctx context.Context, id string) error {
 		var row string
 		err := s.Store.Pool.QueryRow(ctx, "SELECT id FROM runs WHERE start_token = $1", token).Scan(&row)
 		if err == nil {
-			return s.attach(ctx, row, run)
+			err = s.attach(ctx, row, run)
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
+		// A conflict means that someone reused the token of another run, so it
+		// says nothing about this one.
+		if !errors.Is(err, pgx.ErrNoRows) && !errors.Is(err, store.ErrConflict) {
 			return err
 		}
 	}

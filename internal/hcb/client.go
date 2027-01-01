@@ -169,16 +169,19 @@ func (c *Client) Transactions(ctx context.Context, access, org, after string) (p
 		q.Set("after", after)
 	}
 	var out struct {
-		More *bool         `json:"has_more"`
-		Data []Transaction `json:"data"`
+		More  *bool          `json:"has_more"`
+		Total *int           `json:"total_count"`
+		Data  *[]Transaction `json:"data"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/api/v4/organizations/"+url.PathEscape(org)+"/transactions?"+q.Encode(), access, "", nil, &out); err != nil {
 		return nil, false, err
 	}
-	if out.More == nil {
+	// A transfer that is missing here can be sent again, so an odd answer must
+	// not pass for an empty ledger.
+	if out.More == nil || out.Data == nil || *out.Data == nil || (after == "" && len(*out.Data) == 0 && out.Total != nil && *out.Total > 0) {
 		return nil, false, errors.New("HCB returned an incomplete list")
 	}
-	return out.Data, *out.More, nil
+	return *out.Data, *out.More, nil
 }
 
 // Transaction reads one transaction.

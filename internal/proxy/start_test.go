@@ -82,6 +82,21 @@ func TestAsyncRunBelongsToItsCaller(t *testing.T) {
 	}
 }
 
+// Clients wait for runs by polling lists, so these cannot lag behind.
+func TestListsShowTheCurrentStatus(t *testing.T) {
+	e := newEnv(t)
+	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: 20 * time.Millisecond} }
+	a := e.caller("Alpha")
+	a.want(201, "POST", "/v2/acts/actPublic1/runs", "{}")
+	time.Sleep(40 * time.Millisecond)
+	if items := a.want(200, "GET", "/v2/actor-runs?status=SUCCEEDED", "").items(t); len(items) != 1 {
+		t.Errorf("%v", items)
+	}
+	a.want(201, "POST", "/v2/acts/actPublic2/runs", "{}")
+	time.Sleep(40 * time.Millisecond)
+	a.want(200, "GET", "/v2/acts/actPublic2/runs/last?status=SUCCEEDED", "")
+}
+
 func TestWaitForFinish(t *testing.T) {
 	e := newEnv(t)
 	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: 50 * time.Millisecond} }

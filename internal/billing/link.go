@@ -47,6 +47,10 @@ var (
 // errReconnect means that only a person can make the connection work again.
 var errReconnect = errors.New("the HCB connection is no longer valid; connect it again")
 
+// errNoToken means that a request was not sent, because there was no access
+// token for it.
+var errNoToken = errors.New("no HCB access token")
+
 // linkTTL is how long a person has to approve a connection.
 const linkTTL = 30 * time.Minute
 
@@ -274,14 +278,14 @@ func (b *Billing) saveToken(ctx context.Context, db store.DB, id string, t *hcb.
 func (b *Billing) call(ctx context.Context, connection string, f func(access string) error) error {
 	access, err := b.accessToken(ctx, connection, "")
 	if err != nil {
-		return err
+		return errors.Join(errNoToken, err)
 	}
 	err = f(access)
 	if he, ok := errors.AsType[*hcb.Error](err); !ok || he.Status != 401 {
 		return err
 	}
 	if access, err = b.accessToken(ctx, connection, access); err != nil {
-		return err
+		return errors.Join(errNoToken, err)
 	}
 	return f(access)
 }

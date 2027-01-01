@@ -78,6 +78,11 @@ func (b *Billing) findLost(ctx context.Context) error {
 	}
 	seen, err := b.incoming(ctx, connection, org, since.Add(-dateSlack))
 	if err != nil {
+		for _, o := range lost {
+			if time.Since(o.sent) > b.Window {
+				err = errors.Join(err, b.flag(ctx, o.id, "The parent's ledger cannot be read. Check the ledger connection, or check this transfer by hand."))
+			}
+		}
 		return fmt.Errorf("read the parent's ledger: %w", err)
 	}
 	var errs []error

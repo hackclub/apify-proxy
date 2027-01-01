@@ -188,12 +188,9 @@ func (s *Service) check(ctx context.Context, id string) error {
 	if err != nil {
 		return nil // costs of running runs are best effort
 	}
-	var limit int64
-	if err := s.Store.Pool.QueryRow(ctx, "SELECT reserved_micros FROM runs WHERE apify_run_id = $1", id).Scan(&limit); err != nil {
+	limit, ok, err := s.costLimit(ctx, id)
+	if err != nil || !ok || cost <= limit {
 		return err
-	}
-	if limit == 0 || cost <= limit {
-		return nil
 	}
 	// Apify enforces the charge limit only for some pricing models.
 	s.Log.Warn("aborting a run that costs more than its limit", "apify_run", id, "cost_micros", cost, "limit_micros", limit)
@@ -204,6 +201,54 @@ func (s *Service) check(ctx context.Context, id string) error {
 	if resp.Status/100 != 2 {
 		return &apify.Error{Response: *resp}
 	}
+	return nil
+}
+
+// costLimit returns the most that a running run may cost. It reports false for
+// a run that an operator assigned, since the account did not start it.
+func (s *Service) costLimit(ctx context.Context, id string) (int64, bool, error) {
+	var row, account string
+	var reserved, budget int64
+	var child bool
+	err := s.Store.Pool.QueryRow(ctx, `SELECT r.id, r.account_id, r.reserved_micros, r.parent_run_id IS NOT NULL, a.spend_limit_micros
+		FROM runs r JOIN accounts a ON a.id = r.account_id WHERE r.apify_run_id = $1`, id).Scan(&row, &account, &reserved, &child, &budget)
+	if err != nil || reserved > 0 || !child {
+		return reserved, reserved > 0, err
+	}
+	// A run started by another run has no reservation. It may use what is left
+	// of the month.
+	spent, err := MonthSpend(ctx, s.Store.Pool, account, row)
+	return budget - spent, true, err
+}
+
+// maxRefresh bounds the upstream requests for one list.
+const maxRefresh = 20
+
+// Refresh reads an account's newest running runs, so that lists show their
+// current status.
+func (s *Service) Refresh(ctx context.Context, account string) error {
+	rows, err := s.Store.Pool.Query(ctx, `SELECT apify_run_id FROM runs WHERE account_id = $1 AND state = 'running'
+		ORDER BY started_at DESC LIMIT $2`, account, maxRefresh)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Go(func() {
+			run, err := s.Client.Run(ctx, id, 0)
+			if err == nil {
+				err = s.Observe(ctx, run)
+			}
+			if err != nil {
+				s.Log.Warn("run could not be refreshed", "apify_run", id, "err", err)
+			}
+		})
+	}
+	wg.Wait()
 	return nil
 }
 

@@ -128,6 +128,15 @@ func (s *Server) Start(actor, parent, cost string) string {
 	return r.ID
 }
 
+// StartRunning is Start for a run that lasts until Finish.
+func (s *Server) StartRunning(actor, parent string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.start(actor, "", nil, "", Outcome{Delay: -1})
+	r.Parent = parent
+	return r.ID
+}
+
 // Finish ends a run now.
 func (s *Server) Finish(id, status, cost string) {
 	s.mu.Lock()
@@ -422,7 +431,7 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	after, _ := time.Parse(time.RFC3339Nano, q.Get("startedAfter"))
-	var items []any
+	items := []any{}
 	total := 0
 	for _, run := range all {
 		if run.Started.Before(after) {
