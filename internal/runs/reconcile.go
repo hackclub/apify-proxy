@@ -66,31 +66,45 @@ func (s *Service) Reconcile(ctx context.Context) error {
 }
 
 // scan reads the whole upstream list since a moment, oldest first, so that
-// parents come before the runs they started.
+// parents come before the runs they started. A run that is missing from it can
+// free a reservation, so a list with anything odd in it is an error.
 func (s *Service) scan(ctx context.Context, since time.Time) error {
 	limit := s.listPage
 	if limit == 0 {
 		limit = defaultListPage
 	}
 	var errs []error
-	for page := range maxListPages {
+	incomplete := func() error { return errors.Join(errIncomplete, errors.Join(errs...)) }
+	seen := map[string]bool{}
+	total := 0
+	for range maxListPages {
 		var list struct {
-			Items *[]apify.Run `json:"items"`
-			Count *int         `json:"count"`
+			Items  *[]apify.Run `json:"items"`
+			Count  *int         `json:"count"`
+			Offset *int         `json:"offset"`
+			Total  *int         `json:"total"`
 		}
-		q := url.Values{"startedAfter": {since.UTC().Format("2006-01-02T15:04:05.000Z")}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(page * limit)}}
+		offset := len(seen)
+		q := url.Values{"startedAfter": {since.UTC().Format("2006-01-02T15:04:05.000Z")}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(offset)}}
 		if err := s.Client.JSON(ctx, http.MethodGet, "/v2/actor-runs", q, &list); err != nil {
 			return err
 		}
-		// A run that is missing here can free a reservation, so an odd answer
-		// must not pass for an empty list.
-		if list.Items == nil || *list.Items == nil || (list.Count != nil && *list.Count != len(*list.Items)) {
-			return errors.Join(errIncomplete, errors.Join(errs...))
+		if list.Items == nil || *list.Items == nil || list.Count == nil || list.Offset == nil || list.Total == nil {
+			return incomplete()
 		}
 		items := *list.Items
+		// New runs join at the end. A shrinking list moves runs across the page
+		// border, where they would be missed.
+		if *list.Count != len(items) || *list.Offset != offset || *list.Total < total || *list.Total < offset+len(items) {
+			return incomplete()
+		}
+		total = *list.Total
 		ids := make([]string, len(items))
 		for i, r := range items {
-			ids[i] = r.ID
+			if r.ID == "" || seen[r.ID] {
+				return incomplete()
+			}
+			ids[i], seen[r.ID] = r.ID, true
 		}
 		rows, err := s.Store.Pool.Query(ctx, `SELECT id FROM unnest($1::text[]) WITH ORDINALITY AS t(id, n)
 			WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.apify_run_id = t.id)
@@ -108,21 +122,22 @@ func (s *Service) scan(ctx context.Context, since time.Time) error {
 				errs = append(errs, fmt.Errorf("run %s: %w", id, err))
 			}
 		}
-		if len(items) < limit {
+		if len(seen) == total {
 			return errors.Join(errs...)
 		}
+		if len(items) == 0 {
+			break
+		}
 	}
-	return errIncomplete
+	return incomplete()
 }
 
 // identify finds out who pays for an unknown upstream run.
 func (s *Service) identify(ctx context.Context, id string) error {
 	// The list leaves out the client details that identify a run.
 	run, err := s.Client.Run(ctx, id, 0)
-	if apify.IsStatus(err, http.StatusNotFound) {
-		return nil
-	}
 	if err != nil {
+		// Even a 404 says nothing about a run that was just listed.
 		return err
 	}
 	if token := startToken(run.Meta.UserAgent); token != "" {
