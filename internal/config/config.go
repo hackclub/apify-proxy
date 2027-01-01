@@ -22,6 +22,8 @@ type Config struct {
 	DatabaseURL string
 	PublicURL   string
 	LogLevel    slog.Level
+	// MigrateOnStart lets the server update the schema itself.
+	MigrateOnStart bool
 
 	ApifyToken   string
 	ApifyBaseURL string
@@ -60,6 +62,8 @@ func Load(getenv func(string) string) (*Config, error) {
 		Port:        int(l.integer("PORT", 8080, 1, 65535)),
 		DatabaseURL: l.required("DATABASE_URL"),
 		PublicURL:   l.url("PUBLIC_URL", ""),
+
+		MigrateOnStart: l.boolean("MIGRATE_ON_START"),
 
 		ApifyToken:   l.required("APIFY_TOKEN"),
 		ApifyBaseURL: l.url("APIFY_BASE_URL", "https://api.apify.com"),

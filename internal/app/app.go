@@ -68,6 +68,7 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 		DefaultSpendLimitMicros: cfg.DefaultSpendLimitMicros, DefaultRunMaxMicros: cfg.DefaultRunMaxMicros,
 	}))
 	mux.HandleFunc("GET /oauth/hcb/callback", a.callback)
+	mux.HandleFunc("GET /health", a.health)
 	mux.HandleFunc("GET /healthz", a.health)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintln(w, "This is an Apify proxy. Use it as the base URL of an Apify client.")

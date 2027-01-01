@@ -22,14 +22,21 @@ You need Go 1.27, Postgres 16 or newer, and an Apify API token.
 3. `make run`, then open `/admin/`.
 4. Add an account and create a key for it.
 
-`docker build .` makes an image with the commands `server`, `migrate` and `keygen`. Run `migrate` before `server`. `GET /healthz` is the health check.
+### Run it in a container
+
+`docker build .` makes an image with the commands `server` (the default), `migrate` and `keygen` in `/usr/local/bin`. It has no shell.
+
+- **Settings** come from environment variables only. The server listens on `PORT`, 8080 by default.
+- **Migrations.** Run `migrate` before each new version. If your platform has no step for that, set `MIGRATE_ON_START=true`. Several replicas may start at once.
+- **Health.** `GET /health` answers 200, or 503 when the database is unreachable. Use it for readiness and startup checks. Do not use it for liveness, because a restart does not repair the database.
+- **Stopping.** After SIGTERM the server accepts requests for 3 more seconds, then gives open ones 20 seconds. Allow it 30. Runs and transfers in progress continue after the restart.
 
 ### Turn billing on
 
 Usage is recorded from the start, but money only moves when `BILLING_ENABLED=true`.
 
-1. Create an OAuth application at HCB with the redirect URL `PUBLIC_URL/oauth/hcb/callback`. Set `HCB_CLIENT_ID`, `HCB_CLIENT_SECRET` and `HCB_PARENT_ORG_ID`.
-2. On each account's page, press **Link HCB**. A person who may send transfers from that organization opens the link. Or connect one service user who is in every organization, under **HCB**.
+1. Create an OAuth application at HCB with the redirect URL `PUBLIC_URL/oauth/hcb/callback` and the scopes `restricted organizations:read transfers:write transactions:write ledgers:read`. Only `ledgers:read` allows reading transactions; `transactions:write` does not include it. Set `HCB_CLIENT_ID`, `HCB_CLIENT_SECRET` and `HCB_PARENT_ORG_ID`.
+2. On each account's page, press **Link HCB**. A manager of that organization opens the link. HCB also requires that the parent organization is in transparency mode, or that this person manages it too. Or connect one service user who is in every organization, under **HCB**.
 3. Under **HCB**, connect a ledger reader: a user who can see the parent organization. Without it the proxy cannot find out what happened to a transfer whose answer was lost, and asks you instead.
 
 ## What clients notice

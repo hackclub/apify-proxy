@@ -268,8 +268,10 @@ func TestRestartFinishesOpenWork(t *testing.T) {
 
 func TestHealth(t *testing.T) {
 	e := newEnv(t)
-	if r := e.send("GET", "/healthz", "", nil); r.status != 200 {
-		t.Errorf("%+v", r)
+	for _, path := range []string{"/health", "/healthz"} {
+		if r := e.send("GET", path, "", nil); r.status != 200 {
+			t.Errorf("%s: %+v", path, r)
+		}
 	}
 	e.stop()
 	a, err := New(e.cfg, e.store, slog.New(slog.DiscardHandler))
@@ -277,10 +279,12 @@ func TestHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.store.Close()
-	w := httptest.NewRecorder()
-	a.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/healthz", nil))
-	if w.Code != 503 {
-		t.Errorf("healthy without a database: %d", w.Code)
+	for _, path := range []string{"/health", "/healthz"} {
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 503 {
+			t.Errorf("%s is healthy without a database: %d", path, w.Code)
+		}
 	}
 }
 

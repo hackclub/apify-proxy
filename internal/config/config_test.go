@@ -42,6 +42,9 @@ func TestDefaults(t *testing.T) {
 	if c.AllowFullPermissionActors {
 		t.Error("full permission actors must be off by default")
 	}
+	if c.MigrateOnStart {
+		t.Error("migrations on start must be off by default")
+	}
 }
 
 func TestMissingRequired(t *testing.T) {
@@ -107,5 +110,17 @@ func TestBillingNeedsHCBSettings(t *testing.T) {
 	}
 	if _, err := load(m); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestMigrateOnStart(t *testing.T) {
+	m := valid()
+	m["MIGRATE_ON_START"] = "true"
+	if c, err := load(m); err != nil || !c.MigrateOnStart {
+		t.Errorf("%+v %v", c, err)
+	}
+	m["MIGRATE_ON_START"] = "sometimes"
+	if _, err := load(m); err == nil {
+		t.Error("nonsense accepted")
 	}
 }
