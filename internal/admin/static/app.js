@@ -200,7 +200,7 @@ function tokenForm(hcb) {
 
 async function accountsPage() {
   const [o, hcb, tokens] = await Promise.all([api("GET", "/overview"), api("GET", "/hcb"), api("GET", "/tokens").then((v) => v.items)]);
-  const open = o.unattributed_runs + o.problem_runs + o.transfers_needing_attention;
+  const open = o.unattributed_runs + o.problem_runs + o.transfers_needing_attention + o.accounts_with_unclear_runs;
   const add = form(settingFields({ hcb_org_id: "", spend_limit_usd: o.default_spend_limit_usd }, o, hcb), "Add account", (v) => act("Account added.", () => api("POST", "/accounts", settings(v)).then(() => null)));
   add.id = "new-account";
   return [
@@ -277,7 +277,7 @@ const transferColumns = [["Created", (t) => when(t.created_at)], ["Account", (t)
   ["State", (t) => h("span", { class: t.state === "completed" ? "good" : t.attention && "bad" }, t.state)], ["Tries", (t) => t.attempts, true], ["Detail", (t) => t.attention || t.last_error || t.hcb_transfer_id]];
 
 async function attentionPage() {
-  const [o, runs, lost, transfers] = await Promise.all([api("GET", "/overview"), ...["/unattributed", "/problem-runs", "/transfers?attention=1"].map((x) => api("GET", x).then((v) => v.items))]);
+  const [o, runs, lost, held, transfers] = await Promise.all([api("GET", "/overview"), ...["/unattributed", "/problem-runs", "/held-runs", "/transfers?attention=1"].map((x) => api("GET", x).then((v) => v.items))]);
   return [
     h("h2", null, "Transfers"),
     table([...transferColumns, ["Token", (t) => t.token], ["", (t) => {
@@ -296,6 +296,14 @@ async function attentionPage() {
     h("h2", null, "Runs with an unknown cost"),
     table([["Run", (r) => r.id], ["Account", (r) => r.account], ["Limit", (r) => usd(r.reserved_usd), true], ["Problem", (r) => r.problem], ["", (r) => form([["cost_usd", "Cost, USD", { required: true, inputmode: "decimal", size: 8 }]], "Set cost",
       (v) => act("Cost recorded.", () => api("POST", "/problem-runs/" + encodeURIComponent(r.id) + "/resolve", v).then(() => null)))]], lost, "None."),
+    held.length > 0 && h("h2", null, "Old runs that another organization may have to pay for"),
+    held.length > 0 && h("p", null, "Before an upgrade, an account could change its HCB organization without a trace. New costs of these runs are not billed. An account with an open bill for them does not pay until you decide."),
+    held.length > 0 && table([["Account", (x) => h("a", { href: "#account/" + x.account_id }, x.account)], ["Organization now", (x) => x.hcb_org_id || "none"], ["Runs", (x) => x.runs, true], ["Billed to the account", (x) => usd(x.booked_usd), true], ["Held back", (x) => usd(x.held_usd), true], ["", (x) => {
+      const answer = (label, same, sure) => button(label, "Done.", () => api("POST", "/accounts/" + x.account_id + "/old-runs", { same_organization: same }).then(() => null), sure);
+      if (!x.unclear) return x.payer_org_id ? "They belong to " + x.payer_org_id + ". Settle this by hand." : "They belong to an earlier organization. Settle this by hand.";
+      return h("div", { class: "row" }, answer(x.hcb_org_id ? "The organization never changed" : "It never had an organization", true, x.hcb_org_id ? "Are you sure? " + x.hcb_org_id + " then pays for all of these runs." : "Are you sure? The organization that you link next then pays for all of these runs."),
+        x.hcb_org_id && answer("They belong to an earlier one", false, "Are you sure? They then come off the bill of this account."));
+    }]], held, ""),
   ];
 }
 

@@ -62,8 +62,13 @@ func TestJoiningAnOrganization(t *testing.T) {
 	}
 	one, two := hcb.Org{ID: "org_child1", Slug: "child-one"}, hcb.Org{ID: "org_child2", Slug: "child-two"}
 	e.exec("INSERT INTO runs (account_id, actor_id, state, apify_run_id, cost_micros) VALUES ($1, 'act', 'finished', 'run1', 5000000)", a)
-	join(one, nil)
-	join(two, nil)
+	join(one, ErrUnclear)
+	for payer, bound := range map[string]error{"org_child1": ErrBound, "child-one": ErrBound, "": nil} {
+		e.exec("UPDATE runs SET payer_org_id = $1", payer)
+		join(one, nil)
+		join(two, bound)
+	}
+	e.exec("UPDATE runs SET payer_org_id = ''")
 	e.sweep()
 	join(one, nil)
 	join(two, ErrBound)

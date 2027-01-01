@@ -198,6 +198,16 @@ func (b *Billing) claim(ctx context.Context, a *store.Account, from string, manu
 		if payer != a.HCBOrgID {
 			return nil
 		}
+		// Old usage that may be another organization's waits for an operator,
+		// and so does the rest, since the balance is one sum.
+		var unclear bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs r JOIN ledger_entries l ON l.run_id = r.id WHERE r.account_id = $1 AND r.payer_org_id IS NULL)`, account).Scan(&unclear); err != nil {
+			return err
+		}
+		if unclear {
+			b.Log.Warn("an account does not pay until an operator says whose its old runs are", "account_id", account)
+			return nil
+		}
 		balance, err := Balance(ctx, tx, account)
 		if err != nil {
 			return err

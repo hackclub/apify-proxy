@@ -155,6 +155,19 @@ func New(o Options) http.Handler {
 		}
 		return object{}, s.Runs.ResolveCost(r.Context(), r.PathValue("id"), cost)
 	})
+	route("GET /held-runs", 200, func(r *http.Request) (any, error) { return s.list(r, runs.HeldRuns) })
+	route("POST /accounts/{id}/old-runs", 200, func(r *http.Request) (any, error) {
+		var in struct {
+			Same *bool `json:"same_organization"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		if in.Same == nil {
+			return nil, bad("same_organization is required")
+		}
+		return object{}, s.Runs.ResolvePayer(r.Context(), r.PathValue("id"), *in.Same)
+	})
 	route("GET /transfers", 200, s.transfers)
 	route("POST /transfers/{id}/retry", 200, func(r *http.Request) (any, error) {
 		return object{}, s.Billing.Retry(r.Context(), r.PathValue("id"))
@@ -244,8 +257,10 @@ func (s *server) answer(w http.ResponseWriter, r *http.Request, status int, f fu
 		case errors.Is(err, store.ErrConflict):
 			status, message = http.StatusConflict, "already exists"
 		case errors.Is(err, billing.ErrDisabled), errors.Is(err, billing.ErrNotAllowed), errors.Is(err, billing.ErrNoOrg),
-			errors.Is(err, billing.ErrBound), errors.Is(err, billing.ErrUnpaid):
+			errors.Is(err, billing.ErrBound), errors.Is(err, billing.ErrUnclear), errors.Is(err, billing.ErrUnpaid):
 			status, message = http.StatusConflict, err.Error()
+		case errors.Is(err, runs.ErrPayer):
+			status, message = http.StatusConflict, "An account without an organization cannot leave these runs to another one. Add another account instead."
 		}
 	}
 	if status >= 500 {

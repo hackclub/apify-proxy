@@ -111,6 +111,32 @@ func TestChildAndRestartedRunsStayWithinTheBill(t *testing.T) {
 	e.wantBill(plain, s.AccountID, 15, 8)
 }
 
+// What a run starts belongs to the same organization as the run.
+func TestChildOfAnUnclearRunIsHeldToo(t *testing.T) {
+	e := newEnv(t)
+	s, plain := e.limitedKey(e.account("Alpha", 1000), 8)
+	e.plan("1", -1)
+	parent := e.start(s)
+	e.exec("UPDATE runs SET payer_org_id = NULL")
+	child := e.fake.StartRunning("actPublic2", parent)
+	e.reconcile()
+	e.fake.Finish(child, "SUCCEEDED", "6")
+	e.fake.Finish(parent, "SUCCEEDED", "1")
+	e.check()
+	e.settle(time.Minute)
+	if n := e.num("SELECT count(*) FROM runs WHERE payer_org_id IS NULL AND cost_micros > 0"); n != 2 || e.ledger(s.AccountID) != 0 {
+		t.Errorf("%d held, ledger %d", n, e.ledger(s.AccountID))
+	}
+	// Once it is clear, the limit of the key still caps the bill.
+	e.plan("4", 0)
+	e.exec("UPDATE api_keys SET max_spend_micros = 11000000")
+	e.start(s)
+	e.settle(time.Minute)
+	e.exec("UPDATE api_keys SET max_spend_micros = 8000000")
+	e.must(e.ResolvePayer(e.ctx, s.AccountID, true))
+	e.wantBill(plain, s.AccountID, 11, 8)
+}
+
 func TestResolvedCostStaysWithinTheBill(t *testing.T) {
 	e := newEnv(t)
 	s, plain := e.limitedKey(e.account("Alpha", 1000), 5)

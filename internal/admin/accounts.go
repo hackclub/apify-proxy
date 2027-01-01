@@ -60,21 +60,22 @@ func (s *server) overview(r *http.Request) (any, error) {
 		return nil, err
 	}
 	accounts, _ := v.(object)
-	var unattributed, problems, transfers int
+	var unattributed, problems, transfers, unclear int
 	var ledger bool
 	err = s.Store.Pool.QueryRow(r.Context(), `SELECT
 		(SELECT count(*) FROM unattributed_runs WHERE resolved_at IS NULL),
 		(SELECT count(*) FROM runs WHERE problem <> ''),
 		(SELECT count(*) FROM hcb_transfers WHERE attention <> ''),
+		(SELECT count(DISTINCT account_id) FROM runs WHERE payer_org_id IS NULL),
 		EXISTS (SELECT 1 FROM hcb_connections c JOIN hcb_connection_orgs o ON o.connection_id = c.id
 			WHERE c.status = 'active' AND c.purpose IN ('ledger', 'service') AND (o.org_id = $1 OR o.slug = $1))`, s.Billing.ParentOrg).
-		Scan(&unattributed, &problems, &transfers, &ledger)
+		Scan(&unattributed, &problems, &transfers, &unclear, &ledger)
 	if err != nil {
 		return nil, err
 	}
 	return object{
 		"accounts": accounts["items"], "billing_enabled": s.Billing.Enabled, "ledger_connected": ledger,
-		"unattributed_runs": unattributed, "problem_runs": problems, "transfers_needing_attention": transfers,
+		"unattributed_runs": unattributed, "problem_runs": problems, "transfers_needing_attention": transfers, "accounts_with_unclear_runs": unclear,
 		"default_run_max_usd": money.USD(s.DefaultRunMaxMicros), "default_spend_limit_usd": money.USD(s.DefaultSpendLimitMicros),
 	}, nil
 }
@@ -225,8 +226,10 @@ func (s *server) updateAccount(r *http.Request) (any, error) {
 				return err
 			}
 		}
-		_, err = store.UpdateAccount(r.Context(), tx, a.ID, n)
-		return err
+		if _, err = store.UpdateAccount(r.Context(), tx, a.ID, n); err != nil || n.HCBOrgID == a.HCBOrgID || n.HCBOrgID == "" {
+			return err
+		}
+		return s.Runs.Attribute(r.Context(), tx, a.ID, false, "", a.HCBOrgID, p.org.ID, p.org.Slug)
 	})
 	if err != nil {
 		return nil, err

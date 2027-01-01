@@ -112,9 +112,10 @@ func UpdateAccount(ctx context.Context, db DB, id string, n NewAccount) (*Accoun
 }
 
 // LockAccount returns one account and keeps others from billing it or starting
-// runs for it until tx ends.
+// runs for it until tx ends. Recording the cost of a run goes on, since that
+// holds the run, which the caller may want next.
 func LockAccount(ctx context.Context, tx pgx.Tx, id string) (*Account, error) {
-	return scanAccount(tx.QueryRow(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = $1 AND pool_id IS NULL FOR UPDATE", id))
+	return scanAccount(tx.QueryRow(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = $1 AND pool_id IS NULL FOR NO KEY UPDATE", id))
 }
 
 // SuspendAccount blocks new runs for an account.

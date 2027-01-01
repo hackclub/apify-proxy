@@ -161,15 +161,22 @@ func recheck(ctx context.Context, tx pgx.Tx, row string, at time.Time, worker bo
 
 // setCost records a new cost and bills only the difference. The caller holds
 // the lock on the run. Apify can charge more than a run was allowed, but the
-// organization agreed to the limit of the key, so the rest stays unbilled.
+// organization agreed to the limit of the key, so the rest stays unbilled. A run
+// that belongs to another organization, or maybe does, only gets its cost.
 func setCost(ctx context.Context, tx pgx.Tx, row, account string, cost int64) error {
 	var old *int64
-	if err := tx.QueryRow(ctx, "SELECT cost_micros FROM runs WHERE id = $1", row).Scan(&old); err != nil {
+	var known int64
+	var bills bool
+	if err := tx.QueryRow(ctx, "SELECT cost_micros, "+booked+", "+billable+" FROM runs WHERE id = $1", row).Scan(&old, &known, &bills); err != nil {
 		return err
 	}
-	kind, delta := "usage", cost
+	if !bills {
+		_, err := tx.Exec(ctx, "UPDATE runs SET cost_micros = $2, observed_micros = $2 WHERE id = $1", row, cost)
+		return err
+	}
+	kind, delta := "usage", cost-known
 	if old != nil {
-		kind, delta = "adjustment", cost-*old
+		kind = "adjustment"
 	}
 	account, err := payer(ctx, tx, account)
 	if err != nil {
@@ -200,7 +207,7 @@ func setCost(ctx context.Context, tx pgx.Tx, row, account string, cost int64) er
 		return nil
 	}
 	var total, billed int64
-	err = tx.QueryRow(ctx, `SELECT (SELECT coalesce(sum(cost_micros), 0)::bigint FROM runs WHERE api_key_id = $1), `+Billed, key).Scan(&total, &billed)
+	err = tx.QueryRow(ctx, `SELECT (SELECT coalesce(sum(CASE WHEN `+billable+` THEN cost_micros ELSE `+booked+` END), 0)::bigint FROM runs WHERE api_key_id = $1), `+Billed, key).Scan(&total, &billed)
 	if err != nil {
 		return err
 	}
@@ -406,8 +413,12 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, request
 			return err
 		}
 		var cost int64
-		if err := tx.QueryRow(ctx, "SELECT greatest(cost_micros, observed_micros) FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost); err != nil {
+		var bills bool
+		if err := tx.QueryRow(ctx, "SELECT greatest(cost_micros, observed_micros), "+billable+" FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost, &bills); err != nil {
 			return err
+		}
+		if !bills {
+			return ErrPayer
 		}
 		others, err := MonthSpend(ctx, tx, b.payer, row)
 		if err != nil {

@@ -45,6 +45,7 @@ Billing is on by default: accounts that owe money pay by themselves. The server 
    - For an organization that you are not in, press **Link HCB** on the page of an account that has it and send the link to a manager. Or let the manager make a token at `/approve/`, which connects their organization too.
    - Or connect one service user who is a manager of every organization, under **HCB**.
    - An account keeps its organization from its first start or transfer on, because Apify can correct the cost of a run long after it was paid, and that belongs to the organization that had the run. Before that, you can change the organization as long as the balance is zero. To move to another organization later, add another account with new keys. An account without an organization can get its first one at any time, which then pays what the account already owes.
+   - Earlier versions let an account change its organization without a trace. If somebody edited an account after a run and nothing proves who pays for it, the run appears under **Attention** after the upgrade. Its new costs are not billed, it can't be restarted, and an account with an open bill for such runs does not pay until you answer there whether the organization ever changed. An account without an organization needs that answer before it gets one.
 3. Under **HCB**, connect a ledger reader: a user who can see the parent organization. Without it the proxy cannot find out what happened to a transfer whose answer was lost, and asks you instead.
 
 ## Limited tokens
@@ -116,7 +117,7 @@ Structured results have the same shape as those of Apify's server, and each tool
 4. HCB has no idempotency keys. So every transfer is stored first and carries a unique token in its name. If the answer is lost, the transfer is *unknown* and is not sent again until a complete ledger of the parent shows that it did not happen. Anything odd in an answer or in the ledger leaves it *unknown*. If HCB ever described a different transfer than the one sent, a missing entry is no proof either: the transfer is held until the ledger shows the exact payment or you decide on the **Attention** page.
 5. For retryable refusals the proxy makes up to five attempts with growing pauses, then suspends the account. Some problems, such as a permission refusal or an explicit rejection by HCB, require attention immediately.
 
-The **Attention** page lists what needs a person: unclear transfers, runs that nobody started through the proxy, and runs whose cost is lost.
+The **Attention** page lists what needs a person: unclear transfers, old runs that another organization may have to pay for, runs that nobody started through the proxy, and runs whose cost is lost.
 
 Storage and API traffic have no price per run at Apify, so the owner of the shared account pays for them.
 

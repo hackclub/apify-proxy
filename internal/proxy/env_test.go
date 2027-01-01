@@ -157,7 +157,7 @@ func (c *caller) adopt(runID string) fakeapify.Run {
 		snap, _ := json.Marshal(r.JSON())
 		var row string
 		err := c.env.store.Pool.QueryRow(c.env.ctx, `INSERT INTO runs (account_id, api_key_id, apify_run_id, actor_id, task_id, state, apify_status,
-			snapshot, dataset_id, store_id, queue_id, started_at) VALUES ($1,$2,$3,$4,$5,'finished',$6,$7,$8,$9,$10,$11) RETURNING id`,
+			snapshot, dataset_id, store_id, queue_id, started_at, payer_org_id) VALUES ($1,$2,$3,$4,$5,'finished',$6,$7,$8,$9,$10,$11,(SELECT coalesce(hcb_org_id, '') FROM accounts WHERE id = $1)) RETURNING id`,
 			c.account, c.keyID, r.ID, r.ActID, r.TaskID, r.Status, snap, r.Dataset, r.Store, r.Queue, r.Started).Scan(&row)
 		if err != nil {
 			c.env.t.Fatal(err)

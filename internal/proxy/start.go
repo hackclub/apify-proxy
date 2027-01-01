@@ -355,6 +355,8 @@ func startError(err error) error {
 		return fail(http.StatusPaymentRequired, "token-limit-reached", "This API key has no room left in its own spend limit. Open runs hold part of it until they end. Ask for a new key to spend more.")
 	case errors.Is(err, runs.ErrRunLimit):
 		return fail(http.StatusPaymentRequired, "run-limit-reached", "This run has used up its charge limit, or the limit is above what one run may cost now. Resurrect it once it has ended, which sets a new limit.")
+	case errors.Is(err, runs.ErrPayer):
+		return fail(http.StatusForbidden, "run-of-another-organization", "This run is from before the account had its current HCB organization, so it cannot go on. Start a new one.")
 	case errors.Is(err, runs.ErrKeyEnded):
 		return fail(http.StatusUnauthorized, "user-or-token-not-found", "The API key is not valid.")
 	case errors.Is(err, runs.ErrOtherKey):

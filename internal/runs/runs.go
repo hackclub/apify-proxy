@@ -126,9 +126,9 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 				return ErrKeyLimit
 			}
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token, reserved_micros)
-			VALUES ($1, $2, $3, $4, 'starting', $5, $6) RETURNING id`,
-			spec.AccountID, spec.KeyID, spec.ActorID, spec.TaskID, token, p.MaxMicros).Scan(&p.ID)
+		err = tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token, reserved_micros, payer_org_id)
+			VALUES ($1, $2, $3, $4, 'starting', $5, $6, (SELECT coalesce(hcb_org_id, '') FROM accounts WHERE id = $7)) RETURNING id`,
+			spec.AccountID, spec.KeyID, spec.ActorID, spec.TaskID, token, p.MaxMicros, b.payer).Scan(&p.ID)
 		// A run with less budget than asked for can stop early, so its result
 		// is not for others.
 		if err != nil || spec.CacheKey == nil || p.MaxMicros < spec.MaxMicros {
@@ -411,13 +411,16 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 			return err
 		}
 		var reserved, known int64
-		var again bool
+		var again, bills bool
 		// The cost of a run from an earlier month counts for this one from now
 		// on, so it has to fit too.
-		err = tx.QueryRow(ctx, `SELECT reserved_micros, greatest(observed_micros, cost_micros), state = 'finished' OR counted_at < date_trunc('month', now(), 'UTC')
-			FROM runs WHERE id = $1 FOR UPDATE`, row).Scan(&reserved, &known, &again)
+		err = tx.QueryRow(ctx, `SELECT reserved_micros, greatest(observed_micros, cost_micros), state = 'finished' OR counted_at < date_trunc('month', now(), 'UTC'), `+billable+`
+			FROM runs WHERE id = $1 FOR UPDATE`, row).Scan(&reserved, &known, &again, &bills)
 		if err != nil {
 			return err
+		}
+		if !bills {
+			return ErrPayer
 		}
 		others, err := MonthSpend(ctx, tx, b.payer, row)
 		if err != nil {

@@ -177,8 +177,8 @@ func startToken(agent string) string {
 	return agent[i+len(TokenMarker):]
 }
 
-const insertAdopted = `INSERT INTO runs (account_id, api_key_id, apify_run_id, actor_id, parent_run_id, state, started_at, observed_micros, check_at)
-	SELECT account_id, api_key_id, apify_run_id, actor_id, nullif(parent_run_id, ''), 'running', started_at, coalesce(cost_micros, 0), now() FROM adopted
+const insertAdopted = `INSERT INTO runs (account_id, api_key_id, apify_run_id, actor_id, parent_run_id, state, started_at, observed_micros, check_at, payer_org_id)
+	SELECT account_id, api_key_id, apify_run_id, actor_id, nullif(parent_run_id, ''), 'running', started_at, coalesce(cost_micros, 0), now(), payer_org_id FROM adopted
 	ON CONFLICT (apify_run_id) DO NOTHING`
 
 // adoptChildren gives open runs to the account that owns their parent run,
@@ -188,7 +188,7 @@ func adoptChildren(ctx context.Context, tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `WITH adopted AS (
 			UPDATE unattributed_runs u SET resolved_at = now(), resolution = 'assigned' FROM runs r
 			WHERE u.resolved_at IS NULL AND u.parent_run_id <> '' AND r.apify_run_id = u.parent_run_id
-			RETURNING r.account_id, r.api_key_id, u.apify_run_id, u.actor_id, u.parent_run_id, u.started_at, u.cost_micros) `+insertAdopted)
+			RETURNING r.account_id, r.api_key_id, u.apify_run_id, u.actor_id, u.parent_run_id, u.started_at, u.cost_micros, r.payer_org_id) `+insertAdopted)
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
@@ -198,10 +198,14 @@ func adoptChildren(ctx context.Context, tx pgx.Tx) error {
 // Assign bills an unattributed run, and the runs it started, to an account.
 func (s *Service) Assign(ctx context.Context, apifyRunID, account string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		// The organization must not change in between.
+		if _, err := store.LockAccount(ctx, tx, account); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `WITH adopted AS (
 			UPDATE unattributed_runs u SET resolved_at = now(), resolution = 'assigned' FROM accounts a
 			WHERE u.resolved_at IS NULL AND u.apify_run_id = $1 AND a.id = $2
-			RETURNING a.id AS account_id, NULL::uuid AS api_key_id, u.apify_run_id, u.actor_id, u.parent_run_id, u.started_at, u.cost_micros) `+insertAdopted,
+			RETURNING a.id AS account_id, NULL::uuid AS api_key_id, u.apify_run_id, u.actor_id, u.parent_run_id, u.started_at, u.cost_micros, coalesce(a.hcb_org_id, '') AS payer_org_id) `+insertAdopted,
 			apifyRunID, account)
 		if err != nil {
 			return store.Translate(err)
