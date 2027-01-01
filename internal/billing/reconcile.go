@@ -24,9 +24,32 @@ const (
 
 // open is a transfer with an unknown outcome.
 type open struct {
-	id, account, from, token string
-	cents                    int64
-	sent                     time.Time
+	payment
+	id, account string
+	sent        time.Time
+}
+
+// payment is what identifies a transfer at HCB.
+type payment struct {
+	from, to, token string
+	cents           int64
+}
+
+// mismatch says how a transfer at HCB differs from the payment, or "".
+func (p payment) mismatch(x *hcb.Transfer) string {
+	switch {
+	case x.AmountCents != p.cents:
+		return "another amount"
+	case !x.From.Is(p.from):
+		return "another sender"
+	case !x.To.Is(p.to):
+		return "another recipient"
+	case !strings.Contains(x.Reason, p.token):
+		return "another name"
+	case !x.Dead() && !x.Settled() && !x.InReview():
+		return "a status that the proxy does not know"
+	}
+	return ""
 }
 
 // Reconcile looks unknown transfers up in the parent's ledger, and follows
@@ -45,18 +68,33 @@ func (b *Billing) Reconcile(ctx context.Context) error {
 }
 
 func (b *Billing) findLost(ctx context.Context) error {
-	rows, err := b.Store.Pool.Query(ctx, "SELECT id, account_id, from_org_id, token, amount_cents, sent_at FROM hcb_transfers WHERE state = 'unknown'")
+	rows, err := b.Store.Pool.Query(ctx, "SELECT id, account_id, from_org_id, to_org_id, token, amount_cents, sent_at FROM hcb_transfers WHERE state = 'unknown'")
 	if err != nil {
 		return err
 	}
 	lost, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (o open, err error) {
-		err = r.Scan(&o.id, &o.account, &o.from, &o.token, &o.cents, &o.sent)
+		err = r.Scan(&o.id, &o.account, &o.from, &o.to, &o.token, &o.cents, &o.sent)
 		return o, err
 	})
-	if err != nil || len(lost) == 0 {
+	if err != nil {
 		return err
 	}
-	connection, org, err := b.connection(ctx, PurposeLedger, b.ParentOrg)
+	// The parent can have changed since a transfer was sent. Only the ledger of
+	// its own recipient shows what happened.
+	groups := map[string][]open{}
+	for _, o := range lost {
+		groups[o.to] = append(groups[o.to], o)
+	}
+	var errs []error
+	for to, group := range groups {
+		errs = append(errs, b.findIn(ctx, to, group))
+	}
+	return errors.Join(errs...)
+}
+
+// findIn looks for transfers in the ledger of their recipient.
+func (b *Billing) findIn(ctx context.Context, to string, lost []open) error {
+	connection, org, err := b.connection(ctx, PurposeLedger, to)
 	if errors.Is(err, store.ErrNotFound) {
 		for _, o := range lost {
 			if time.Since(o.sent) > b.Window {
@@ -76,7 +114,7 @@ func (b *Billing) findLost(ctx context.Context) error {
 			since = o.sent
 		}
 	}
-	seen, err := b.incoming(ctx, connection, org, since.Add(-dateSlack))
+	seen, err := b.transfers(ctx, connection, org, since.Add(-dateSlack))
 	if err != nil {
 		for _, o := range lost {
 			if time.Since(o.sent) > b.Window {
@@ -92,39 +130,61 @@ func (b *Billing) findLost(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// incoming lists the transfers into the parent since a moment.
-func (b *Billing) incoming(ctx context.Context, connection string, org hcb.Org, since time.Time) ([]*hcb.Transfer, error) {
+var errLedger = errors.New("the ledger is incomplete")
+
+// transfers lists the transfers in a ledger since a moment. It fails unless
+// every line since then was read.
+func (b *Billing) transfers(ctx context.Context, connection string, org hcb.Org, since time.Time) ([]*hcb.Transfer, error) {
 	var out []*hcb.Transfer
-	after := ""
+	seen := map[string]bool{}
+	after, newest, sorted := "", time.Time{}, true
 	for range maxPages {
-		var page []hcb.Transaction
-		var more bool
+		var page *hcb.Page
 		err := b.call(ctx, connection, func(access string) (err error) {
-			page, more, err = b.HCB.Transactions(ctx, access, org.ID, after)
+			page, err = b.HCB.Transactions(ctx, access, org.ID, after)
 			return err
 		})
 		if err != nil {
 			return nil, err
 		}
-		for i := range page {
-			x := &page[i]
-			if x.Transfer != nil && x.Transfer.To.Is(org.ID) && !x.Transfer.Dead() {
-				out = append(out, x.Transfer)
-			}
-			// Pending lines come first whatever their age.
-			if day, err := time.Parse(time.DateOnly, x.Date); err == nil && !x.Pending && day.Before(since) {
-				return out, nil
-			}
-			after = x.ID
+		if page == nil {
+			return nil, errLedger
 		}
-		if !more {
+		old := false
+		for i := range page.Rows {
+			x := &page.Rows[i]
+			if seen[x.ID] {
+				return nil, errLedger
+			}
+			seen[x.ID], after = true, x.ID
+			if t := x.Transfer; t != nil {
+				if t.TransactionID == "" {
+					t.TransactionID = x.ID
+				}
+				out = append(out, t)
+			}
+			// Settled lines follow the pending ones, newest first.
+			day, err := time.Parse(time.DateOnly, x.Date)
+			switch {
+			case x.Pending:
+				sorted = sorted && newest.IsZero()
+			case err != nil:
+				sorted = false
+			default:
+				sorted = sorted && (newest.IsZero() || !day.After(newest))
+				newest = day
+				old = old || day.Before(since)
+			}
+		}
+		// The count tells a complete list from a cut one.
+		if n := len(seen); n > page.Total || page.More != (n < page.Total) || (page.More && len(page.Rows) == 0) {
+			return nil, errLedger
+		}
+		if !page.More || (old && sorted) {
 			return out, nil
 		}
-		if len(page) == 0 {
-			break
-		}
 	}
-	return nil, errors.New("the ledger is incomplete")
+	return nil, errLedger
 }
 
 // judge decides what happened to one lost transfer. Anything short of clear
@@ -134,10 +194,13 @@ func (b *Billing) judge(ctx context.Context, o open, seen []*hcb.Transfer) error
 	similar := false
 	for _, x := range seen {
 		if strings.Contains(x.Reason, o.token) {
-			matches = append(matches, x)
+			// A rejected transfer moved no money.
+			if !x.Dead() || o.mismatch(x) != "" {
+				matches = append(matches, x)
+			}
 			continue
 		}
-		if x.AmountCents == o.cents && x.From.Is(o.from) && !similar {
+		if x.AmountCents == o.cents && x.From.Is(o.from) && x.To.Is(o.to) && !x.Dead() && !similar {
 			var ours bool
 			err := b.Store.Pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM hcb_transfers WHERE hcb_transfer_id = $1 OR (id <> $2 AND strpos($3, token) > 0))",
 				x.ID, o.id, x.Reason).Scan(&ours)
@@ -150,8 +213,8 @@ func (b *Billing) judge(ctx context.Context, o open, seen []*hcb.Transfer) error
 	switch {
 	case len(matches) > 1:
 		return b.flag(ctx, o.id, fmt.Sprintf("The parent's ledger has %d transfers with this token.", len(matches)))
-	case len(matches) == 1 && (matches[0].AmountCents != o.cents || !matches[0].From.Is(o.from)):
-		return b.flag(ctx, o.id, "The parent's ledger has this token with another amount or sender.")
+	case len(matches) == 1 && o.mismatch(matches[0]) != "":
+		return b.flag(ctx, o.id, "The parent's ledger has this token with "+o.mismatch(matches[0])+".")
 	case len(matches) == 1:
 		b.Log.Info("found a lost transfer", "transfer", o.id, "hcb_transfer", matches[0].ID)
 		return b.complete(ctx, o.id, matches[0])
@@ -174,36 +237,46 @@ func (b *Billing) flag(ctx context.Context, id, attention string) error {
 // followReviews takes a payment back when HCB rejects a transfer that it had
 // accepted.
 func (b *Billing) followReviews(ctx context.Context) error {
-	rows, err := b.Store.Pool.Query(ctx, `SELECT id, transaction_id FROM hcb_transfers
+	rows, err := b.Store.Pool.Query(ctx, `SELECT id, transaction_id, coalesce(hcb_transfer_id, ''), from_org_id, to_org_id, token, amount_cents FROM hcb_transfers
 		WHERE state = 'completed' AND remote_status NOT IN ('completed', '') AND transaction_id <> '' ORDER BY created_at`)
 	if err != nil {
 		return err
 	}
-	type review struct{ id, transaction string }
+	type review struct {
+		payment
+		id, transaction, remote string
+	}
 	waiting, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (v review, err error) {
-		err = r.Scan(&v.id, &v.transaction)
+		err = r.Scan(&v.id, &v.transaction, &v.remote, &v.from, &v.to, &v.token, &v.cents)
 		return v, err
 	})
-	if err != nil || len(waiting) == 0 {
-		return err
-	}
-	connection, _, err := b.connection(ctx, PurposeLedger, b.ParentOrg)
-	if errors.Is(err, store.ErrNotFound) {
-		b.Log.Warn("transfers under review cannot be followed without a ledger connection", "count", len(waiting))
-		return nil
-	}
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, v := range waiting {
+		connection, _, err := b.connection(ctx, PurposeLedger, v.to)
+		if errors.Is(err, store.ErrNotFound) {
+			b.Log.Warn("a transfer under review cannot be followed without a ledger connection", "transfer", v.id)
+			continue
+		}
+		if err != nil {
+			return err
+		}
 		var x *hcb.Transaction
-		err := b.call(ctx, connection, func(access string) (err error) {
+		err = b.call(ctx, connection, func(access string) (err error) {
 			x, err = b.HCB.Transaction(ctx, access, v.transaction)
 			return err
 		})
 		if err != nil || x == nil || x.Transfer == nil {
 			errs = append(errs, fmt.Errorf("transfer %s: %w", v.id, errors.Join(err, errors.New("its review could not be read"))))
+			continue
+		}
+		if x.Transfer.TransactionID == "" {
+			x.Transfer.TransactionID = x.ID
+		}
+		if wrong := v.mismatch(x.Transfer); wrong != "" || x.Transfer.ID != v.remote {
+			errs = append(errs, fmt.Errorf("transfer %s: its review describes another transfer (%s)", v.id, wrong))
 			continue
 		}
 		if x.Transfer.Dead() {

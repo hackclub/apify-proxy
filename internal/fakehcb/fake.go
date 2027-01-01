@@ -338,3 +338,10 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, user, org string) 
 	}
 	reply(w, 200, map[string]any{"total_count": len(mine), "has_more": end < len(mine), "data": data})
 }
+
+// Latest returns the newest transfer. Only hooks that run inside a request may
+// call it, because the fake is locked then.
+func (s *Server) Latest() *Transfer { return s.transfers[len(s.transfers)-1] }
+
+// Describe renders a transfer as HCB does.
+func (s *Server) Describe(x *Transfer) map[string]any { return s.transferJSON(x) }

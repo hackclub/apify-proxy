@@ -77,6 +77,18 @@ func (t *Transfer) Dead() bool {
 	return t.Status == "rejected" || t.Status == "errored" || t.Status == "failed"
 }
 
+// whole reports whether everything that identifies the transfer is there.
+func (t *Transfer) whole() bool {
+	return t.ID != "" && t.Status != "" && t.AmountCents > 0 && t.From.ID != "" && t.To.ID != ""
+}
+
+// Settled reports a transfer that moved its money.
+func (t *Transfer) Settled() bool { return t.Status == "completed" }
+
+// InReview reports a transfer that waits for approval. Its transaction shows
+// the decision later.
+func (t *Transfer) InReview() bool { return t.Status == "pending" && t.TransactionID != "" }
+
 // Transaction is one line of an organization's ledger.
 type Transaction struct {
 	ID       string    `json:"id"`
@@ -161,9 +173,23 @@ func NotExecuted(err error) bool {
 	return ok
 }
 
+// Page is part of a ledger.
+type Page struct {
+	Rows []Transaction
+	// Total counts the rows of the whole ledger.
+	Total int
+	// More reports that other pages follow.
+	More bool
+}
+
+var errPage = errors.New("HCB returned an incomplete list")
+
 // Transactions reads one page of a ledger, pending ones first, then newest
 // first. The cursor after is the ID of the last transaction seen.
-func (c *Client) Transactions(ctx context.Context, access, org, after string) (page []Transaction, more bool, err error) {
+//
+// A transfer that is missing here can be sent again, so a page with anything
+// odd in it is an error.
+func (c *Client) Transactions(ctx context.Context, access, org, after string) (*Page, error) {
 	q := url.Values{"limit": {strconv.Itoa(100)}}
 	if after != "" {
 		q.Set("after", after)
@@ -174,14 +200,17 @@ func (c *Client) Transactions(ctx context.Context, access, org, after string) (p
 		Data  *[]Transaction `json:"data"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/api/v4/organizations/"+url.PathEscape(org)+"/transactions?"+q.Encode(), access, "", nil, &out); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	// A transfer that is missing here can be sent again, so an odd answer must
-	// not pass for an empty ledger.
-	if out.More == nil || out.Data == nil || *out.Data == nil || (after == "" && len(*out.Data) == 0 && out.Total != nil && *out.Total > 0) {
-		return nil, false, errors.New("HCB returned an incomplete list")
+	if out.More == nil || out.Total == nil || out.Data == nil || *out.Data == nil {
+		return nil, errPage
 	}
-	return *out.Data, *out.More, nil
+	for _, x := range *out.Data {
+		if x.ID == "" || (x.Transfer != nil && !x.Transfer.whole()) {
+			return nil, errPage
+		}
+	}
+	return &Page{Rows: *out.Data, Total: *out.Total, More: *out.More}, nil
 }
 
 // Transaction reads one transaction.

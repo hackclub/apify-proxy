@@ -126,9 +126,9 @@ const stateUnlinked = "unlinked"
 
 // transfer is a claimed transfer that is ready to send.
 type transfer struct {
-	id, account, from, to, token string
-	cents                        int64
-	attempts                     int
+	payment
+	id, account string
+	attempts    int
 }
 
 // charge sends the next transfer of one account, if there is one. It returns
@@ -174,7 +174,7 @@ func (b *Billing) claim(ctx context.Context, account, from string, manual bool) 
 	if err != nil {
 		return nil, err
 	}
-	t := &transfer{account: account, from: from, to: b.ParentOrg, token: token, attempts: 1}
+	t := &transfer{account: account, payment: payment{from: from, to: b.ParentOrg, token: token}, attempts: 1}
 	due := false
 	err = b.Store.InTx(ctx, func(tx pgx.Tx) error {
 		// The lock makes concurrent sweeps see each other's transfers.
@@ -227,12 +227,16 @@ func (b *Billing) claim(ctx context.Context, account, from string, manual bool) 
 // record stores the outcome of a request that was sent.
 func (b *Billing) record(ctx context.Context, t *transfer, sent *hcb.Transfer, err error) (string, error) {
 	log := b.Log.With("transfer", t.id, "account_id", t.account, "cents", t.cents)
+	wrong := ""
+	if err == nil && sent != nil {
+		wrong = t.mismatch(sent)
+	}
 	switch {
+	case wrong != "":
+		log.Error("HCB reports a different transfer than the one sent", "hcb_transfer", sent.ID, "difference", wrong)
+		return StateUnknown, b.unknown(ctx, t.id, "HCB reports "+wrong+".", "HCB answered with "+wrong+". Check the parent's ledger.")
 	case err == nil && sent != nil && sent.Dead():
 		return StateFailed, b.fail(ctx, t, "HCB rejected the transfer.", "HCB rejected the transfer at once. Find out why, then retry it.")
-	case err == nil && sent != nil && (sent.AmountCents != t.cents || !sent.From.Is(t.from)):
-		log.Error("HCB reports a different transfer than the one sent", "got_cents", sent.AmountCents)
-		return StateUnknown, b.unknown(ctx, t.id, "HCB reports another amount or sender.", "HCB reports another amount or sender than the one requested.")
 	case err == nil && sent != nil:
 		log.Info("transfer completed", "hcb_transfer", sent.ID)
 		return StateCompleted, b.complete(ctx, t.id, sent)
