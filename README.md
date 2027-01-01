@@ -73,7 +73,7 @@ Before you create or approve a token, the form shows the shared monthly limit, w
 { "mcpServers": { "apify": { "type": "http", "url": "https://proxy.example.com/mcp", "headers": { "Authorization": "Bearer apx_..." } } } }
 ```
 
-Leave out `headers` if the agent has no token yet.
+Leave out `headers` if the agent has no token yet. Clients that run in a web page also need their origin in `MCP_ALLOWED_ORIGINS`.
 
 ### Asking for a token
 
