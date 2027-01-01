@@ -78,6 +78,11 @@ type KeyStatus struct {
 	// BilledMicros is what the organization was billed so far. It stays within
 	// MaxMicros even if the runs cost more, which UnbilledMicros tells.
 	BilledMicros, UnbilledMicros int64
+	// LeastMicros is what the smallest run reserves.
+	LeastMicros int64
+	// RunsFull means that the key or its account has as many open runs as it
+	// may, so the next one has to wait.
+	RunsFull bool
 	// Month is shared with everything else that the account pays for.
 	Month     Budget
 	ExpiresAt *time.Time
@@ -93,21 +98,25 @@ func (k *KeyStatus) LeftMicros() int64 {
 	return max(0, *k.MaxMicros-k.SpentMicros-k.HeldMicros)
 }
 
-// NextRunMicros is what a run may cost that starts now.
+// NextRunMicros is what a run may cost that starts now. It is zero when not even
+// the smallest one can start.
 func (k *KeyStatus) NextRunMicros() int64 {
-	if k.Status != KeyActive {
+	if k.Status != KeyActive || k.RunsFull {
 		return 0
 	}
 	n := min(k.RunMaxMicros, k.Month.LeftMicros)
 	if k.MaxMicros != nil {
 		n = min(n, k.LeftMicros())
 	}
+	if n < k.LeastMicros {
+		return 0
+	}
 	return n
 }
 
 // Key looks a key up by its plaintext, even one that no longer works.
 func (s *Service) Key(ctx context.Context, plain string) (*KeyStatus, error) {
-	var k KeyStatus
+	k := KeyStatus{LeastMicros: s.LeastReserve()}
 	var revoked, expired, suspended bool
 	var total int64
 	var id, payer string
@@ -137,16 +146,21 @@ func (s *Service) Key(ctx context.Context, plain string) (*KeyStatus, error) {
 		return nil, err
 	}
 	k.Month = *month
+	err = s.roomForRun(ctx, s.Store.Pool, payer, id, "")
+	k.RunsFull = errors.Is(err, ErrKeyRuns) || errors.Is(err, ErrAccountRuns)
+	if err != nil && !k.RunsFull {
+		return nil, err
+	}
 	switch {
 	case revoked:
 		k.Status = KeyRevoked
 	case expired:
 		k.Status = KeyExpired
-	case k.MaxMicros != nil && k.LeftMicros() == 0:
+	case k.MaxMicros != nil && k.LeftMicros() < k.LeastMicros:
 		k.Status = KeyExhausted
 	case suspended:
 		k.Status = KeySuspended
-	case k.Month.LeftMicros == 0:
+	case k.Month.LeftMicros < k.LeastMicros:
 		k.Status = KeyMonthOver
 	default:
 		k.Status = KeyActive

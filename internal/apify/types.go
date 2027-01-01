@@ -13,6 +13,23 @@ import (
 	"github.com/hackclub/apify-proxy/internal/money"
 )
 
+// Memory is an amount of memory in MB. What is not a positive whole number
+// reads as zero, which means unknown, so that it cannot spoil the rest.
+type Memory int64
+
+// UnmarshalJSON never fails.
+func (m *Memory) UnmarshalJSON(b []byte) error {
+	n, err := strconv.ParseInt(string(b), 10, 64)
+	if err != nil || n < 0 {
+		n = 0
+	}
+	*m = Memory(n)
+	return nil
+}
+
+// MB returns the number of megabytes, or zero when it is unknown.
+func (m Memory) MB() int64 { return int64(m) }
+
 // Run statuses that matter here.
 const (
 	StatusSucceeded = "SUCCEEDED"
@@ -35,7 +52,10 @@ type Run struct {
 	DefaultKeyValueStoreID string       `json:"defaultKeyValueStoreId"`
 	DefaultRequestQueueID  string       `json:"defaultRequestQueueId"`
 	UsageTotalUSD          *json.Number `json:"usageTotalUsd"`
-	Meta                   struct {
+	Options                struct {
+		Memory Memory `json:"memoryMbytes"`
+	} `json:"options"`
+	Meta struct {
 		Origin     string `json:"origin"`
 		UserAgent  string `json:"userAgent"`
 		ActorRunID string `json:"actorRunId"`
@@ -87,6 +107,8 @@ type Actor struct {
 	Username        string `json:"username"`
 	IsPublic        bool   `json:"isPublic"`
 	PermissionLevel string `json:"actorPermissionLevel"`
+	// Memory is what its runs have by default.
+	Memory Memory `json:"-"`
 }
 
 // FullPermissions is the level at which an Actor can read the whole account.
@@ -117,10 +139,17 @@ func (c *Client) Actor(ctx context.Context, ident string) (*Actor, error) {
 	if ok && now.Before(e.expires) {
 		return &e.actor, nil
 	}
-	var a Actor
-	if err := c.JSON(ctx, http.MethodGet, "/v2/actors/"+url.PathEscape(ident), nil, &a); err != nil {
+	var full struct {
+		Actor
+		Defaults struct {
+			Memory Memory `json:"memoryMbytes"`
+		} `json:"defaultRunOptions"`
+	}
+	if err := c.JSON(ctx, http.MethodGet, "/v2/actors/"+url.PathEscape(ident), nil, &full); err != nil {
 		return nil, err
 	}
+	a := full.Actor
+	a.Memory = full.Defaults.Memory
 	if a.ID == "" {
 		return nil, errors.New("response does not describe an Actor")
 	}
@@ -139,14 +168,23 @@ type Task struct {
 	ActID      string `json:"actId"`
 	Name       string `json:"name"`
 	ModifiedAt string `json:"modifiedAt"`
+	// Memory is what its runs have by default. Zero leaves it to the Actor.
+	Memory Memory `json:"-"`
 }
 
 // Task reads a saved task.
 func (c *Client) Task(ctx context.Context, ident string) (*Task, error) {
-	var t Task
-	if err := c.JSON(ctx, http.MethodGet, "/v2/actor-tasks/"+url.PathEscape(ident), nil, &t); err != nil {
+	var full struct {
+		Task
+		Options struct {
+			Memory Memory `json:"memoryMbytes"`
+		} `json:"options"`
+	}
+	if err := c.JSON(ctx, http.MethodGet, "/v2/actor-tasks/"+url.PathEscape(ident), nil, &full); err != nil {
 		return nil, err
 	}
+	t := full.Task
+	t.Memory = full.Options.Memory
 	if t.ID == "" || t.ActID == "" {
 		return nil, errors.New("response does not describe a task")
 	}

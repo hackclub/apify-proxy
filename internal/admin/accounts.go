@@ -241,7 +241,7 @@ func (s *server) keys(r *http.Request) (any, error) {
 	if _, err := s.Store.Account(r.Context(), r.PathValue("id")); err != nil {
 		return nil, err
 	}
-	return s.list(r, keySQL+" WHERE a.id::text = $1 ORDER BY k.created_at DESC", r.PathValue("id"))
+	return s.list(r, s.keySQL()+" WHERE a.id::text = $1 ORDER BY k.created_at DESC", r.PathValue("id"))
 }
 
 // createKey is the only answer that ever contains a key.

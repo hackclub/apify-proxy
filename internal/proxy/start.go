@@ -68,6 +68,7 @@ type target struct {
 	actorID, taskID string
 	path            string // upstream path of the start
 	cacheID         string
+	memoryMB        int64 // what its runs have by default, or zero
 }
 
 func (h *Handler) target(c *call) (*target, error) {
@@ -77,13 +78,13 @@ func (h *Handler) target(c *call) (*target, error) {
 			return nil, err
 		}
 		return &target{actorID: t.ActID, taskID: t.ID, path: "/v2/actor-tasks/" + url.PathEscape(t.ID) + "/runs",
-			cacheID: "task " + t.ID + " " + t.ModifiedAt}, nil
+			cacheID: "task " + t.ID + " " + t.ModifiedAt, memoryMB: t.Memory.MB()}, nil
 	}
 	a, err := h.actor(c, c.m.Actor)
 	if err != nil {
 		return nil, err
 	}
-	return &target{actorID: a.ID, path: "/v2/actors/" + url.PathEscape(a.ID) + "/runs", cacheID: "actor " + a.ID}, nil
+	return &target{actorID: a.ID, path: "/v2/actors/" + url.PathEscape(a.ID) + "/runs", cacheID: "actor " + a.ID, memoryMB: a.Memory.MB()}, nil
 }
 
 // Values of the cache header on start responses.
@@ -213,6 +214,38 @@ func requestedLimit(query url.Values) (int64, error) {
 	return 0, fail(http.StatusBadRequest, "invalid-value", "maxTotalChargeUsd must be one positive number.")
 }
 
+// requestedMemory reads the memory in MB. It returns zero when it is absent.
+func requestedMemory(query url.Values) (int64, error) {
+	values, ok := query["memory"]
+	if !ok {
+		return 0, nil
+	}
+	if len(values) == 1 {
+		if n, err := strconv.ParseInt(values[0], 10, 64); err == nil && n > 0 {
+			return n, nil
+		}
+	}
+	return 0, fail(http.StatusBadRequest, "invalid-value", "memory must be one positive whole number of megabytes.")
+}
+
+// memory is what a new run will have, as far as that is known.
+func (h *Handler) memory(c *call, t *target, requested int64) int64 {
+	if requested > 0 {
+		return requested
+	}
+	if t.memoryMB > 0 || t.taskID == "" {
+		return t.memoryMB
+	}
+	// A task without its own setting leaves it to the Actor.
+	a, err := h.Client.Actor(c.ctx, t.actorID)
+	if err != nil || a == nil {
+		// The start assumes enough then.
+		h.Log.Warn("the memory of a task's Actor is not known", "actor", t.actorID, "err", err)
+		return 0
+	}
+	return a.Memory.MB()
+}
+
 // chargeLimit is the limit of a new run: what the client asked for, within
 // what the account allows.
 func (h *Handler) chargeLimit(c *call, query url.Values) (int64, error) {
@@ -279,6 +312,10 @@ func (h *Handler) start(c *call) error {
 	if err != nil {
 		return err
 	}
+	memory, err := requestedMemory(query)
+	if err != nil {
+		return err
+	}
 	query.Set("maxTotalChargeUsd", money.USD(limit))
 	p, err := h.plan(c, t, query, body)
 	if err != nil {
@@ -295,7 +332,7 @@ func (h *Handler) start(c *call) error {
 				continue
 			}
 		}
-		run, resp, err := h.launch(c, t, query, body, p, limit)
+		run, resp, err := h.launch(c, t, query, body, p, limit, memory)
 		if errors.Is(err, runs.ErrInFlight) {
 			if conflicts++; follows >= maxFollows || conflicts >= maxConflicts {
 				p.key = nil
@@ -396,8 +433,8 @@ func (h *Handler) lookupFailed(c *call, p *plan, err error) (cacheResult, error)
 	return cacheEmpty, nil
 }
 
-func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use plan, limit int64) (*apify.Run, *apify.Response, error) {
-	p, err := h.Runs.Begin(c.ctx, runs.Spec{AccountID: c.id.AccountID, KeyID: c.id.KeyID, ActorID: t.actorID, TaskID: t.taskID, MaxMicros: limit, CacheKey: use.key, Refresh: !use.read})
+func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use plan, limit, memory int64) (*apify.Run, *apify.Response, error) {
+	p, err := h.Runs.Begin(c.ctx, runs.Spec{AccountID: c.id.AccountID, KeyID: c.id.KeyID, ActorID: t.actorID, TaskID: t.taskID, MaxMicros: limit, MemoryMB: h.memory(c, t, memory), CacheKey: use.key, Refresh: !use.read})
 	if err != nil {
 		return nil, nil, startError(err)
 	}
@@ -426,11 +463,17 @@ func startError(err error) error {
 	case errors.Is(err, runs.ErrSuspended):
 		return fail(http.StatusPaymentRequired, "account-suspended", "This account is suspended. Contact the proxy operator.")
 	case errors.Is(err, runs.ErrOverLimit):
-		return fail(http.StatusPaymentRequired, "spend-limit-reached", "This account has reached its monthly spend limit, which all its keys and tokens share. It starts again on the first day of the next month (UTC). Contact the proxy operator to raise it.")
+		return fail(http.StatusPaymentRequired, "spend-limit-reached", "This account has too little room left in its monthly spend limit, which all its keys and tokens share. Open runs hold part of it until they end, and a run with less memory needs less. It starts again on the first day of the next month (UTC). Contact the proxy operator to raise it.")
 	case errors.Is(err, runs.ErrKeyLimit):
-		return fail(http.StatusPaymentRequired, "token-limit-reached", "This API key has no room left in its own spend limit. Open runs hold part of it until they end. Ask for a new key to spend more.")
+		return fail(http.StatusPaymentRequired, "token-limit-reached", "This API key has too little room left in its own spend limit. Open runs hold part of it until they end, and a run with less memory needs less. Ask for a new key to spend more.")
 	case errors.Is(err, runs.ErrRunLimit):
 		return fail(http.StatusPaymentRequired, "run-limit-reached", "This run has used up its charge limit, or the limit is above what one run may cost now. Resurrect it once it has ended, which sets a new limit.")
+	case errors.Is(err, runs.ErrRunRoom):
+		return fail(http.StatusPaymentRequired, "run-limit-reached", "The limit per run is too low for a run with this much memory. Use less memory.")
+	case errors.Is(err, runs.ErrKeyRuns):
+		return fail(http.StatusTooManyRequests, "too-many-open-runs", "This API key has too many open runs. Wait until one ends, or abort one.")
+	case errors.Is(err, runs.ErrAccountRuns):
+		return fail(http.StatusTooManyRequests, "too-many-open-runs", "This account has too many open runs, counting all its keys and tokens. Wait until one ends, or abort one.")
 	case errors.Is(err, runs.ErrPayer):
 		return fail(http.StatusForbidden, "run-of-another-organization", "This run is from before the account had its current HCB organization, so it cannot go on. Start a new one.")
 	case errors.Is(err, runs.ErrKeyEnded):
@@ -582,7 +625,11 @@ func (h *Handler) reopen(c *call, runID, op string) error {
 		if err != nil {
 			return err
 		}
-		limit, err := h.Runs.Resurrect(c.ctx, runID, c.id.KeyID, requested)
+		memory, err := requestedMemory(query)
+		if err != nil {
+			return err
+		}
+		limit, err := h.Runs.Resurrect(c.ctx, runID, c.id.KeyID, requested, memory)
 		if err != nil {
 			return startError(err)
 		}

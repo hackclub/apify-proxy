@@ -37,6 +37,7 @@ func newEnv(t *testing.T) *env {
 	return &env{t: t, ctx: context.Background(), fake: fake, Service: &Service{
 		Store: s, Client: c, Log: slog.New(slog.DiscardHandler), RunMaxMicros: 5 * money.MicrosPerUSD,
 		SettleDelays: []time.Duration{10 * time.Second, time.Hour, 24 * time.Hour}, PollEvery: 30 * time.Second,
+		ReserveMicros: money.MicrosPerUSD / 5, MaxOpenPerKey: 25, MaxOpenPerAccount: 100,
 	}}
 }
 
@@ -372,7 +373,7 @@ func TestResurrectedRunSettlesAgain(t *testing.T) {
 	id := e.start(a)
 	e.age(48 * time.Hour)
 	e.check()
-	limit, err := e.Resurrect(e.ctx, id, "", 0)
+	limit, err := e.Resurrect(e.ctx, id, "", 0, 0)
 	if err != nil || limit != 5_010_000 {
 		t.Fatalf("limit %d, %v", limit, err)
 	}
@@ -389,7 +390,7 @@ func TestResurrectedRunSettlesAgain(t *testing.T) {
 		t.Errorf("ledger %d, want the whole cost once", got)
 	}
 	e.exec("UPDATE accounts SET spend_limit_micros = 400000")
-	if _, err := e.Resurrect(e.ctx, id, "", 0); !errors.Is(err, ErrOverLimit) {
+	if _, err := e.Resurrect(e.ctx, id, "", 0, 0); !errors.Is(err, ErrOverLimit) {
 		t.Errorf("resurrected over the limit: %v", err)
 	}
 }

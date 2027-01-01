@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 
@@ -110,21 +111,26 @@ func (s *server) hcbConnect(r *http.Request) (any, error) {
 
 // --- Limited tokens ---
 
-const keySQL = `SELECT k.id::text, a.id::text AS account_id, a.name AS account, k.name, k.key_hint AS hint, k.cache_ttl_seconds, k.max_spend_micros, k.run_max_micros,
+// keySQL lists keys. What is left counts as nothing when not even the smallest
+// run can start with it.
+func (s *server) keySQL() string {
+	least := strconv.FormatInt(s.Runs.LeastReserve(), 10)
+	return `SELECT k.id::text, a.id::text AS account_id, a.name AS account, k.name, k.key_hint AS hint, k.cache_ttl_seconds, k.max_spend_micros, k.run_max_micros,
 	k.expires_at, k.created_at, k.last_used_at, k.revoked_at, u.spent_micros, b.unbilled_micros,
 	CASE WHEN k.max_spend_micros IS NOT NULL THEN greatest(0, k.max_spend_micros - u.total_micros) END AS left_micros, u.total_micros - u.spent_micros AS held_micros,
 	CASE WHEN k.revoked_at IS NOT NULL THEN 'revoked' WHEN k.expires_at <= now() THEN 'expired'
-		WHEN u.total_micros >= k.max_spend_micros THEN 'exhausted' WHEN a.status = 'suspended' THEN 'suspended'
-		WHEN m.spent >= a.spend_limit_micros THEN 'monthly_limit_reached' ELSE 'active' END AS status
+		WHEN u.total_micros > k.max_spend_micros - ` + least + ` THEN 'exhausted' WHEN a.status = 'suspended' THEN 'suspended'
+		WHEN m.spent > a.spend_limit_micros - ` + least + ` THEN 'monthly_limit_reached' ELSE 'active' END AS status
 	FROM api_keys k JOIN accounts o ON o.id = k.account_id JOIN accounts a ON a.id = coalesce(o.pool_id, o.id)
 	CROSS JOIN LATERAL (SELECT coalesce(sum(` + runs.Spend + `), 0)::bigint AS spent FROM runs WHERE ` + family + `
 		AND counted_at >= date_trunc('month', now(), 'UTC')) m
 	CROSS JOIN LATERAL (SELECT coalesce(-sum(l.amount_micros), 0)::bigint AS unbilled_micros FROM ledger_entries l JOIN runs r ON r.id = l.run_id WHERE r.api_key_id = k.id AND l.kind = 'excess') b
 	CROSS JOIN LATERAL (SELECT coalesce(sum(` + runs.Known + `), 0)::bigint AS spent_micros, coalesce(sum(` + runs.Spend + `), 0)::bigint AS total_micros
 		FROM runs WHERE api_key_id = k.id) u`
+}
 
 func (s *server) listTokens(r *http.Request) (any, error) {
-	return s.list(r, keySQL+" WHERE k.max_spend_micros IS NOT NULL OR a.token_org_id IS NOT NULL ORDER BY k.created_at DESC LIMIT 200")
+	return s.list(r, s.keySQL()+" WHERE k.max_spend_micros IS NOT NULL OR a.token_org_id IS NOT NULL ORDER BY k.created_at DESC LIMIT 200")
 }
 
 // createToken makes a token in one step. Like createKey, it shows it once.

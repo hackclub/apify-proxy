@@ -271,7 +271,7 @@ async function accountPage(id) {
 }
 
 const runTable = (runs) => table([["Run", (r) => r.id || "–"], ["Key", (r) => r.key_name || "–"], ["Actor", (r) => r.actor_id], ["Status", (r) => r.status || words(r.state)], ["Started", (r) => when(r.started_at)],
-  ["Limit", (r) => usd(r.reserved_usd), true], ["Cost", (r) => usd(r.cost_usd), true], ["Final", (r) => (r.settled ? "yes" : "no")]], runs, "No runs yet.");
+  ["Reserved", (r) => usd(r.reserved_usd), true], ["Cost", (r) => usd(r.cost_usd), true], ["Final", (r) => (r.settled ? "yes" : "no")]], runs, "No runs yet.");
 
 const transferColumns = [["Created", (t) => when(t.created_at)], ["Account", (t) => h("a", { href: "#account/" + t.account_id }, t.account)], ["Amount", (t) => cents(t.amount_cents), true],
   ["State", (t) => h("span", { class: t.state === "completed" ? "good" : t.attention && "bad" }, t.state)], ["Tries", (t) => t.attempts, true], ["Detail", (t) => t.attention || t.last_error || t.hcb_transfer_id]];
@@ -294,7 +294,7 @@ async function attentionPage() {
         button("Dismiss", "Dismissed.", () => api("POST", "/unattributed/" + encodeURIComponent(r.id) + "/dismiss").then(() => null)));
     }]], runs, "None."),
     h("h2", null, "Runs with an unknown cost"),
-    table([["Run", (r) => r.id], ["Account", (r) => r.account], ["Limit", (r) => usd(r.reserved_usd), true], ["Problem", (r) => r.problem], ["", (r) => form([["cost_usd", "Cost, USD", { required: true, inputmode: "decimal", size: 8 }]], "Set cost",
+    table([["Run", (r) => r.id], ["Account", (r) => r.account], ["Reserved", (r) => usd(r.reserved_usd), true], ["Problem", (r) => r.problem], ["", (r) => form([["cost_usd", "Cost, USD", { required: true, inputmode: "decimal", size: 8 }]], "Set cost",
       (v) => act("Cost recorded.", () => api("POST", "/problem-runs/" + encodeURIComponent(r.id) + "/resolve", v).then(() => null)))]], lost, "None."),
     held.length > 0 && h("h2", null, "Old runs that another organization may have to pay for"),
     held.length > 0 && h("p", null, "Before an upgrade, an account could change its HCB organization without a trace. New costs of these runs are not billed. An account with an open bill for them does not pay until you decide."),

@@ -81,6 +81,9 @@ type Service struct {
 	SpendLimitMicros int64
 	// RunMaxMicros is the limit of one run, unless the account has its own.
 	RunMaxMicros int64
+	// LeastRunMicros is what the smallest run reserves. A token needs room for
+	// one.
+	LeastRunMicros int64
 
 	limiter limiter
 }
@@ -301,11 +304,17 @@ func (s *Service) fits(ctx context.Context, tx pgx.Tx, a *store.Account, t *Term
 	if t.RunMaxMicros != nil && *t.RunMaxMicros > limit {
 		return InputError(fmt.Sprintf("one run may cost at most $%s here; choose a lower limit per run", money.USD(limit)))
 	}
+	if t.RunMaxMicros != nil {
+		limit = *t.RunMaxMicros
+	}
+	if min(limit, t.MaxMicros) < s.LeastRunMicros {
+		return InputError(fmt.Sprintf("even the smallest run needs room for $%s; choose higher limits", money.USD(s.LeastRunMicros)))
+	}
 	month, err := runs.MonthBudget(ctx, tx, a.ID)
 	if err != nil {
 		return err
 	}
-	if month.LeftMicros == 0 {
+	if month.LeftMicros < max(1, s.LeastRunMicros) {
 		return InputError(fmt.Sprintf("the tokens of this organization have no room left in their shared monthly limit of $%s, so a new one could not start anything before %s (UTC); ask the operator to raise the limit",
 			money.USD(month.LimitMicros), month.ResetsAt.UTC().Format(time.DateOnly)))
 	}

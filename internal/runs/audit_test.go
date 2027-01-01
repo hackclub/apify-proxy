@@ -142,7 +142,7 @@ func TestStaleReadDoesNotSettleAResurrectedRun(t *testing.T) {
 	e.check()
 	old, err := e.Client.Run(e.ctx, id, 0)
 	old = need(t, old, err)
-	if _, err := e.Resurrect(e.ctx, id, "", 0); err != nil {
+	if _, err := e.Resurrect(e.ctx, id, "", 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := e.Client.Exchange(e.ctx, "POST", "/v2/actor-runs/"+id+"/resurrect", nil, nil, nil)

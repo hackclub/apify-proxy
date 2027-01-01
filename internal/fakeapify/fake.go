@@ -39,6 +39,7 @@ type Run struct {
 	Started                                            time.Time
 	Finished                                           *time.Time
 	MaxCharge                                          string
+	Memory                                             string
 	Query                                              string
 	Body                                               []byte
 	outcome                                            Outcome
@@ -64,6 +65,8 @@ type Server struct {
 	storages map[string]*Storage
 	requests []Request
 
+	// Memory is the default memory in MB of an Actor or a saved task.
+	Memory map[string]int
 	// HideEnd leaves finishedAt out of run objects.
 	HideEnd bool
 	// Plan chooses the outcome of a new run.
@@ -243,7 +246,7 @@ func (r *Run) JSON() map[string]any {
 		"id": r.ID, "actId": r.ActID, "userId": "sharedUser", "status": r.Status, "startedAt": r.Started, "finishedAt": r.Finished,
 		"buildId": "build1", "buildNumber": "1.0.1", "containerUrl": "https://container.example.com",
 		"meta":             map[string]any{"origin": "API", "clientIp": "192.0.2.10", "userAgent": r.UserAgent},
-		"options":          map[string]any{"maxTotalChargeUsd": json.RawMessage(orNull(r.MaxCharge))},
+		"options":          map[string]any{"maxTotalChargeUsd": json.RawMessage(orNull(r.MaxCharge)), "memoryMbytes": json.RawMessage(orNull(r.Memory))},
 		"defaultDatasetId": r.Dataset, "defaultKeyValueStoreId": r.Store, "defaultRequestQueueId": r.Queue,
 	}
 	if r.Parent != "" {
@@ -343,7 +346,19 @@ func (s *Server) actor(w http.ResponseWriter, r *http.Request, seg []string, bod
 		s.startHTTP(w, r, a["id"].(string), "", body)
 		return
 	}
-	data(w, 200, a)
+	data(w, 200, s.withMemory(a, "defaultRunOptions"))
+}
+
+// withMemory adds the options of an Actor or a task, if it has any.
+func (s *Server) withMemory(attributes map[string]any, options string) map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]any{}
+	maps.Copy(out, attributes)
+	if n := s.Memory[fmt.Sprint(out["id"])]; n > 0 {
+		out[options] = map[string]any{"build": "latest", "memoryMbytes": n}
+	}
+	return out
 }
 
 func (s *Server) task(w http.ResponseWriter, r *http.Request, seg []string, body []byte) {
@@ -355,7 +370,7 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request, seg []string, body
 		s.startHTTP(w, r, "actPublic1", "task1", body)
 		return
 	}
-	data(w, 200, map[string]any{"id": "task1", "actId": "actPublic1", "name": "saved", "modifiedAt": "2026-01-01T00:00:00.000Z"})
+	data(w, 200, s.withMemory(map[string]any{"id": "task1", "actId": "actPublic1", "name": "saved", "modifiedAt": "2026-01-01T00:00:00.000Z"}, "options"))
 }
 
 func (s *Server) startHTTP(w http.ResponseWriter, r *http.Request, actor, task string, body []byte) {
@@ -369,6 +384,7 @@ func (s *Server) startHTTP(w http.ResponseWriter, r *http.Request, actor, task s
 	s.mu.Lock()
 	run := s.start(actor, task, body, r.UserAgent(), o)
 	run.MaxCharge = r.URL.Query().Get("maxTotalChargeUsd")
+	run.Memory = r.URL.Query().Get("memory")
 	run.Query = r.URL.RawQuery
 	after := s.AfterStart
 	js := run.JSON()
@@ -418,6 +434,9 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, seg []string) {
 			run.outcome.Delay = -1
 			if v := r.URL.Query().Get("maxTotalChargeUsd"); v != "" {
 				run.MaxCharge = v
+			}
+			if v := r.URL.Query().Get("memory"); v != "" {
+				run.Memory = v
 			}
 		}
 		js, done := run.JSON(), run.Finished != nil

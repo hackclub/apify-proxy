@@ -46,6 +46,13 @@ var (
 	// ErrRunLimit refuses to continue a run that has used up its own limit, or
 	// that may cost more than a run may now.
 	ErrRunLimit = errors.New("charge limit of the run reached")
+	// ErrRunRoom refuses a run whose memory needs a higher reservation than the
+	// limit per run allows.
+	ErrRunRoom = errors.New("the limit per run is too low for the run")
+	// ErrKeyRuns refuses a run for a key that has as many open ones as it may.
+	ErrKeyRuns = errors.New("the key has too many open runs")
+	// ErrAccountRuns does the same for everything that an account pays for.
+	ErrAccountRuns = errors.New("the account has too many open runs")
 	// ErrKeyEnded refuses a start for a key that was revoked or has expired.
 	ErrKeyEnded = errors.New("the key was revoked or has expired")
 	// ErrOtherKey keeps a limited key from spending on the account of another.
@@ -68,6 +75,14 @@ type Service struct {
 	SettleDelays []time.Duration
 	// PollEvery is how often running runs are read.
 	PollEvery time.Duration
+	// WorkerEvery is the pause between two looks for runs that are due.
+	WorkerEvery time.Duration
+	// ReserveMicros is what a run reserves at least for each GB of its memory
+	// and each hour between two checks. See MinReserve.
+	ReserveMicros int64
+	// MaxOpenPerKey and MaxOpenPerAccount limit the open runs of a key and of
+	// everything that an account pays for. Zero means no limit.
+	MaxOpenPerKey, MaxOpenPerAccount int64
 	// Grace holds the work that goes on after a client left.
 	Grace *grace.Group
 
@@ -81,6 +96,8 @@ type Spec struct {
 	// MaxMicros is the charge limit of the run. The limits that the account and
 	// the key have when it starts can lower it.
 	MaxMicros int64
+	// MemoryMB is the memory of the run, or zero when it is not known.
+	MemoryMB int64
 	// CacheKey shares the result with equal requests. Nil keeps it private.
 	CacheKey []byte
 	// Refresh takes the key over from an equal run that holds it.
@@ -91,7 +108,8 @@ type Spec struct {
 type Pending struct {
 	ID    string
 	Token string
-	// MaxMicros is the charge limit that fits the account's budget.
+	// MaxMicros is the charge limit that fits the account's budget. It is never
+	// above what was asked for, even if the run reserves more.
 	MaxMicros int64
 }
 
@@ -110,16 +128,20 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 		}
 		// Every start with this key holds the same lock on the account, so
 		// concurrent ones cannot both use what is left of the key's limit.
-		left, err := room(ctx, tx, b, spec.KeyID)
+		least := s.MinReserve(spec.MemoryMB)
+		left, err := room(ctx, tx, b, spec.KeyID, least)
 		if err != nil {
 			return err
 		}
 		if p.MaxMicros = min(spec.MaxMicros, left); p.MaxMicros <= 0 {
 			return ErrOverLimit
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token, reserved_micros, payer_org_id)
-			VALUES ($1, $2, $3, $4, 'starting', $5, $6, (SELECT coalesce(hcb_org_id, '') FROM accounts WHERE id = $7)) RETURNING id`,
-			spec.AccountID, spec.KeyID, spec.ActorID, spec.TaskID, token, p.MaxMicros, b.payer).Scan(&p.ID)
+		if err := s.roomForRun(ctx, tx, b.payer, spec.KeyID, ""); err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token, reserved_micros, limit_micros, memory_mb, payer_org_id)
+			VALUES ($1, $2, $3, $4, 'starting', $5, $6, $8, nullif($9::bigint, 0), (SELECT coalesce(hcb_org_id, '') FROM accounts WHERE id = $7)) RETURNING id`,
+			spec.AccountID, spec.KeyID, spec.ActorID, spec.TaskID, token, max(p.MaxMicros, least), b.payer, p.MaxMicros, max(0, spec.MemoryMB)).Scan(&p.ID)
 		// A run with less budget than asked for can stop early, so its result
 		// is not for others.
 		if err != nil || spec.CacheKey == nil || p.MaxMicros < spec.MaxMicros {
@@ -351,8 +373,9 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker
 	}
 	_, err = tx.Exec(ctx, `UPDATE runs SET state = $2, apify_status = $3, snapshot = $4,
 			actor_id = coalesce(nullif($5, ''), actor_id), dataset_id = $6, store_id = $7, queue_id = $8,
-			started_at = coalesce($9, started_at, now()), finished_at = $10, observed_micros = greatest(observed_micros, $11) WHERE id = $1`,
-		row, next, run.Status, snapshot, run.ActID, run.DefaultDatasetID, run.DefaultKeyValueStoreID, run.DefaultRequestQueueID, run.StartedAt, finished, seen)
+			started_at = coalesce($9, started_at, now()), finished_at = $10, observed_micros = greatest(observed_micros, $11),
+			memory_mb = coalesce(nullif($12::bigint, 0), memory_mb) WHERE id = $1`,
+		row, next, run.Status, snapshot, run.ActID, run.DefaultDatasetID, run.DefaultKeyValueStoreID, run.DefaultRequestQueueID, run.StartedAt, finished, seen, run.Options.Memory.MB())
 	if err != nil {
 		return err
 	}
@@ -384,9 +407,10 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker
 //
 // Apify keeps the charge limit that the run had, so the proxy cannot lower it
 // here as Resurrect does. A run that ended gets its whole limit back, which has
-// to fit what the month, the key and the limit per run have room for now. A run
-// that is still going holds its limit already. It only needs something left to
-// spend.
+// to fit what the month, the key and the limit per run have room for now. Like a
+// start, it reserves what it can spend between two checks even if its limit is
+// lower, and counts as one more open run. A run that is still going holds its
+// limit already. It only needs something left to spend.
 func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var row, account, owner string
@@ -402,12 +426,13 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 		if err := ownKey(ctx, tx, key, owner); err != nil {
 			return err
 		}
-		var reserved, known int64
+		var reserved, limit, known int64
+		var memory *int64
 		var open, again, bills bool
 		// The cost of a run from an earlier month counts for this one from now
 		// on, so it has to fit too.
-		err = tx.QueryRow(ctx, `SELECT reserved_micros, greatest(observed_micros, cost_micros), state <> 'finished', state = 'finished' OR counted_at < date_trunc('month', now(), 'UTC'), `+billable+`
-			FROM runs WHERE id = $1 FOR UPDATE`, row).Scan(&reserved, &known, &open, &again, &bills)
+		err = tx.QueryRow(ctx, `SELECT reserved_micros, `+chargeLimit+`, memory_mb, greatest(observed_micros, cost_micros), state <> 'finished', state = 'finished' OR counted_at < date_trunc('month', now(), 'UTC'), `+billable+`
+			FROM runs WHERE id = $1 FOR UPDATE`, row).Scan(&reserved, &limit, &memory, &known, &open, &again, &bills)
 		if err != nil {
 			return err
 		}
@@ -431,9 +456,15 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 			return err
 		}
 		month := b.month - others
-		if again && reserved == 0 {
+		if again && limit == 0 {
 			// A run that another run started never had a limit of its own.
-			reserved = max(0, min(known+b.run, month, left))
+			limit = max(0, min(known+b.run, month, left))
+			reserved = limit
+		}
+		var least int64
+		if !open {
+			least = s.MinReserve(deref(memory))
+			reserved = max(limit, known+least)
 		}
 		need := known + 1
 		if again {
@@ -444,16 +475,31 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 			return ErrOverLimit
 		case need > left:
 			return ErrKeyLimit
-		case reserved > 0 && known >= reserved, open && sharing && known >= shared:
+		case limit > 0 && known >= limit, open && sharing && known >= shared:
 			return ErrRunLimit
-		case again && reserved-known > b.run:
+		case again && limit-known > b.run:
 			return ErrRunLimit
+		case least > b.run:
+			return ErrRunRoom
+		}
+		if !open {
+			if err := s.roomForRun(ctx, tx, b.payer, owner, row); err != nil {
+				return err
+			}
 		}
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reopened_at = now(), reserved_micros = $3,
-			counted_at = CASE WHEN $4 THEN now() ELSE counted_at END, check_at = now() + make_interval(secs => $2) WHERE id = $1`, row, s.PollEvery.Seconds(), reserved, again)
+		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reopened_at = now(), reserved_micros = $3, limit_micros = $5,
+			counted_at = CASE WHEN $4 THEN now() ELSE counted_at END, check_at = now() + make_interval(secs => $2) WHERE id = $1`, row, s.PollEvery.Seconds(), reserved, again, limit)
 		return err
 	})
+}
+
+// deref returns zero for a value that is not known.
+func deref(n *int64) int64 {
+	if n == nil {
+		return 0
+	}
+	return *n
 }

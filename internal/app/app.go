@@ -56,7 +56,8 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 		return nil, err
 	}
 	a := &App{cfg: cfg, store: s, log: log, grace: grace.New()}
-	a.runs = &runs.Service{Store: s, Client: client, Log: log, RunMaxMicros: cfg.DefaultRunMaxMicros, SettleDelays: cfg.SettleDelays, PollEvery: pollEvery, Grace: a.grace}
+	a.runs = &runs.Service{Store: s, Client: client, Log: log, RunMaxMicros: cfg.DefaultRunMaxMicros, SettleDelays: cfg.SettleDelays, PollEvery: pollEvery, Grace: a.grace,
+		WorkerEvery: cfg.WorkerInterval, ReserveMicros: cfg.RunReserveMicros, MaxOpenPerKey: cfg.MaxOpenRunsPerKey, MaxOpenPerAccount: cfg.MaxOpenRunsPerAccount}
 	a.billing = &billing.Billing{
 		Store: s, Box: box, Log: log, Enabled: cfg.BillingEnabled, ParentOrg: cfg.HCBParentOrgID,
 		HCB: &hcb.Client{Base: cfg.HCBBaseURL, ClientID: cfg.HCBClientID, ClientSecret: cfg.HCBClientSecret,
@@ -64,7 +65,7 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 		MinCents: cfg.BillingMinCents, Interval: cfg.BillingInterval, Window: cfg.ReconcileWindow, Grace: a.grace,
 	}
 	a.tokens = &tokens.Service{Store: s, Billing: a.billing, Log: log, Enabled: cfg.TokenRequestsEnabled,
-		SpendLimitMicros: cfg.DefaultSpendLimitMicros, RunMaxMicros: cfg.DefaultRunMaxMicros}
+		SpendLimitMicros: cfg.DefaultSpendLimitMicros, RunMaxMicros: cfg.DefaultRunMaxMicros, LeastRunMicros: a.runs.LeastReserve()}
 	api := proxy.New(proxy.Options{
 		Store: s, Client: client, Log: log, Runs: a.runs, CacheTTL: cfg.CacheDefaultTTL, MaxBodyBytes: cfg.MaxBodyBytes,
 		SyncTimeout: cfg.SyncTimeout, AllowFullPermissionActors: cfg.AllowFullPermissionActors,

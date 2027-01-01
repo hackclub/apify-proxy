@@ -445,7 +445,7 @@ func TestChildrenShareTheLimitOfTheirRun(t *testing.T) {
 	e.wantStatus("RUNNING", other)
 	// A new start of the run has a new limit, which old children do not use up.
 	e.check()
-	if limit, err := e.Resurrect(e.ctx, parent, a.KeyID, 0); err != nil || limit != 6_000_000 {
+	if limit, err := e.Resurrect(e.ctx, parent, a.KeyID, 0, 0); err != nil || limit != 6_000_000 {
 		t.Fatalf("%d, %v", limit, err)
 	}
 	if _, err := e.Client.Exchange(e.ctx, "POST", "/v2/actor-runs/"+parent+"/resurrect", nil, nil, nil); err != nil {

@@ -101,7 +101,7 @@ func TestChildAndRestartedRunsStayWithinTheBill(t *testing.T) {
 	e.check()
 	e.settle(time.Minute)
 	e.wantBill(plain, s.AccountID, 7, 7)
-	limit, err := e.Resurrect(e.ctx, parent, s.KeyID, 0)
+	limit, err := e.Resurrect(e.ctx, parent, s.KeyID, 0, 0)
 	if err != nil || limit != 2*usd {
 		t.Fatalf("%d %v", limit, err)
 	}

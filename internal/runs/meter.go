@@ -123,14 +123,15 @@ func (s *Service) readBudget(ctx context.Context, db store.DB, account, key, loc
 	return b, store.Translate(err)
 }
 
-// room returns the most that a new run may cost, or why there can be none.
-func room(ctx context.Context, db store.DB, b *budget, key string) (int64, error) {
+// room returns the most that a new run may cost, or why there can be none. The
+// run reserves at least what least says, so that has to fit too.
+func room(ctx context.Context, db store.DB, b *budget, key string, least int64) (int64, error) {
 	spent, err := MonthSpend(ctx, db, b.payer, "")
 	if err != nil {
 		return 0, err
 	}
 	n := min(b.run, b.month-spent)
-	if n <= 0 {
+	if n <= 0 || least > b.month-spent {
 		return 0, ErrOverLimit
 	}
 	left, limited, err := keyLeft(ctx, db, key, "", true)
@@ -138,9 +139,12 @@ func room(ctx context.Context, db store.DB, b *budget, key string) (int64, error
 		return 0, err
 	}
 	if limited {
-		if n = min(n, left); n <= 0 {
+		if n = min(n, left); n <= 0 || least > left {
 			return 0, ErrKeyLimit
 		}
+	}
+	if least > b.run {
+		return 0, ErrRunRoom
 	}
 	return n, nil
 }
@@ -152,7 +156,7 @@ func (s *Service) CheckRoom(ctx context.Context, account, key string) error {
 	if err != nil {
 		return err
 	}
-	_, err = room(ctx, s.Store.Pool, b, key)
+	_, err = room(ctx, s.Store.Pool, b, key, 0)
 	return err
 }
 
@@ -373,7 +377,7 @@ func (s *Service) costLimit(ctx context.Context, id string) (int64, bool, error)
 	var row, account, key string
 	var limit, budget int64
 	var child bool
-	err := s.Store.Pool.QueryRow(ctx, `SELECT r.id, coalesce(r.api_key_id::text, ''), r.reserved_micros, r.parent_run_id IS NOT NULL, p.id, p.spend_limit_micros
+	err := s.Store.Pool.QueryRow(ctx, `SELECT r.id, coalesce(r.api_key_id::text, ''), `+chargeLimit+`, r.parent_run_id IS NOT NULL, p.id, p.spend_limit_micros
 		FROM runs r JOIN accounts a ON a.id = r.account_id JOIN accounts p ON p.id = coalesce(a.pool_id, a.id) WHERE r.apify_run_id = $1`, id).Scan(&row, &key, &limit, &child, &account, &budget)
 	if err != nil || (limit == 0 && !child) {
 		return 0, false, err
@@ -451,8 +455,10 @@ func (s *Service) vanished(ctx context.Context, id string) error {
 
 // Resurrect reserves budget for a finished run that starts again, and returns
 // its new total charge limit. The limit includes what the run has cost so far.
-// The key is the caller's.
-func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, requested int64) (int64, error) {
+// Like a start, the run reserves what it can spend between two checks even if
+// the limit is lower, and counts as one more open run. The key is the caller's.
+// Zero for memoryMB keeps the memory that the run had.
+func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, requested, memoryMB int64) (int64, error) {
 	var limit int64
 	err := s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var row, account, owner string
@@ -468,8 +474,9 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, request
 			return err
 		}
 		var cost int64
-		var bills bool
-		if err := tx.QueryRow(ctx, "SELECT greatest(cost_micros, observed_micros), "+billable+" FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost, &bills); err != nil {
+		var bills, open bool
+		var memory *int64
+		if err := tx.QueryRow(ctx, "SELECT greatest(cost_micros, observed_micros), memory_mb, "+openRun+", "+billable+" FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost, &memory, &open, &bills); err != nil {
 			return err
 		}
 		if !bills {
@@ -487,19 +494,31 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, request
 		if requested > 0 {
 			limit = min(limit, requested)
 		}
-		if limit = min(limit, b.month-others); limit <= cost {
+		if memoryMB <= 0 {
+			memoryMB = deref(memory)
+		}
+		least := s.MinReserve(memoryMB)
+		if limit = min(limit, b.month-others); limit <= cost || cost+least > b.month-others {
 			return ErrOverLimit
 		}
 		if limited {
-			if limit = min(limit, left); limit <= cost {
+			if limit = min(limit, left); limit <= cost || cost+least > left {
 				return ErrKeyLimit
+			}
+		}
+		if least > b.run {
+			return ErrRunRoom
+		}
+		if !open {
+			if err := s.roomForRun(ctx, tx, b.payer, owner, row); err != nil {
+				return err
 			}
 		}
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reserved_micros = $2, counted_at = now(), reopened_at = now(),
-			check_at = now() + make_interval(secs => $3), problem = '' WHERE id = $1`, row, limit, s.PollEvery.Seconds())
+		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reserved_micros = $2, limit_micros = $4, memory_mb = nullif($5::bigint, 0), counted_at = now(), reopened_at = now(),
+			check_at = now() + make_interval(secs => $3), problem = '' WHERE id = $1`, row, max(limit, cost+least), s.PollEvery.Seconds(), limit, memoryMB)
 		return err
 	})
 	return limit, err

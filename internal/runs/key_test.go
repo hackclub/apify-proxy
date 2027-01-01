@@ -181,7 +181,7 @@ func TestReopenedRunStaysWithinTheLimitOfItsKey(t *testing.T) {
 	e.age(time.Minute)
 	e.check()
 	e.exec("UPDATE accounts SET run_max_micros = 20000000")
-	limit, err := e.Resurrect(e.ctx, id, s.KeyID, 0)
+	limit, err := e.Resurrect(e.ctx, id, s.KeyID, 0, 0)
 	if err != nil || limit != 10_000_000 {
 		t.Errorf("resurrected with %d, %v", limit, err)
 	}
@@ -194,7 +194,7 @@ func TestReopenedRunStaysWithinTheLimitOfItsKey(t *testing.T) {
 	s.MaxMicros = 7_000_000
 	e.begin(s)
 	e.exec("UPDATE accounts SET run_max_micros = NULL")
-	if _, err := e.Resurrect(e.ctx, id, s.KeyID, 0); !errors.Is(err, ErrKeyLimit) {
+	if _, err := e.Resurrect(e.ctx, id, s.KeyID, 0, 0); !errors.Is(err, ErrKeyLimit) {
 		t.Errorf("resurrect: %v", err)
 	}
 	if err := e.Reopen(e.ctx, id, s.KeyID); !errors.Is(err, ErrKeyLimit) {
@@ -209,7 +209,7 @@ func TestLimitedKeyCannotSpendThroughAnotherKeysRun(t *testing.T) {
 	id := e.start(open)
 	e.age(time.Minute)
 	e.check()
-	if _, err := e.Resurrect(e.ctx, id, s.KeyID, 0); !errors.Is(err, ErrOtherKey) {
+	if _, err := e.Resurrect(e.ctx, id, s.KeyID, 0, 0); !errors.Is(err, ErrOtherKey) {
 		t.Errorf("%v", err)
 	}
 	if err := e.Reopen(e.ctx, id, s.KeyID); !errors.Is(err, ErrOtherKey) {

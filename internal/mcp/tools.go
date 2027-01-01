@@ -216,7 +216,8 @@ func (s *Server) tokenToolList() []tool {
 			"inputSchema": props(nil, object{"token": tokenArgument}),
 			"outputSchema": open(object{"status": typed("string", "Whether the token works.", object{"enum": []string{runs.KeyActive, runs.KeyExhausted, runs.KeyExpired, runs.KeyRevoked, runs.KeySuspended, runs.KeyMonthOver}}),
 				"max_limit_usd": typed("string", "The limit, or null without one.", object{"type": []string{"string", "null"}}), "spent_usd": text("Known costs."),
-				"held_usd": text("What open runs may still cost."), "remaining_usd": typed("string", "What new runs may cost.", object{"type": []string{"string", "null"}})}),
+				"held_usd": text("What open runs may still cost."), "remaining_usd": typed("string", "What new runs may cost.", object{"type": []string{"string", "null"}}),
+				"too_many_open_runs": typed("boolean", "Whether the next run has to wait until one ends.")}),
 			"annotations": object{"readOnlyHint": true, "openWorldHint": false},
 		}, s.tokenStatus},
 		{"open_token_request_form", object{
@@ -382,7 +383,7 @@ func (s *Server) tokenStatus(c *call, args json.RawMessage) (object, error) {
 	v := tokens.Month(&k.Month)
 	maps.Copy(v, object{"name": k.Name, "status": k.Status, "max_limit_usd": nil, "per_run_limit_usd": money.USD(k.RunMaxMicros), "next_run_limit_usd": money.USD(k.NextRunMicros()),
 		"billed_usd": money.USD(k.BilledMicros), "unbilled_usd": money.USD(k.UnbilledMicros), "spent_usd": money.USD(k.SpentMicros), "held_usd": money.USD(k.HeldMicros),
-		"remaining_usd": nil, "organization": k.Organization, "expires_at": nil})
+		"remaining_usd": nil, "too_many_open_runs": k.RunsFull, "organization": k.Organization, "expires_at": nil})
 	words := fmt.Sprintf("The token is %s. It has spent $%s and has no limit of its own.", k.Status, money.USD(k.SpentMicros))
 	if k.MaxMicros != nil {
 		v["max_limit_usd"], v["remaining_usd"] = money.USD(*k.MaxMicros), money.USD(k.LeftMicros())
@@ -394,6 +395,9 @@ func (s *Server) tokenStatus(c *call, args json.RawMessage) (object, error) {
 	}
 	words += fmt.Sprintf(" All tokens and keys of the account share $%s a month, of which $%s is available until %s (UTC). One run may cost at most $%s, and the next one $%s.",
 		money.USD(k.Month.LimitMicros), money.USD(k.Month.LeftMicros), k.Month.ResetsAt.UTC().Format(time.DateOnly), money.USD(k.RunMaxMicros), money.USD(k.NextRunMicros()))
+	if k.RunsFull {
+		words += " Too many runs are open, so the next one has to wait until one ends."
+	}
 	if k.ExpiresAt != nil {
 		v["expires_at"] = k.ExpiresAt.UTC().Format(time.RFC3339)
 	}

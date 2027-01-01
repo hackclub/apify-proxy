@@ -46,6 +46,9 @@ func TestDefaults(t *testing.T) {
 	if c.DefaultRunMaxMicros != 5_000_000 {
 		t.Errorf("run max = %d", c.DefaultRunMaxMicros)
 	}
+	if c.RunReserveMicros != 200_000 || c.MaxOpenRunsPerKey != 25 || c.MaxOpenRunsPerAccount != 100 {
+		t.Errorf("reserve %d, open runs %d and %d", c.RunReserveMicros, c.MaxOpenRunsPerKey, c.MaxOpenRunsPerAccount)
+	}
 	if c.AllowFullPermissionActors {
 		t.Error("full permission actors must be off by default")
 	}
@@ -92,6 +95,27 @@ func TestRejectsUnsafeValues(t *testing.T) {
 				t.Errorf("want an error naming %s, got %v", key, err)
 			}
 		})
+	}
+}
+
+func TestReserveAndOpenRuns(t *testing.T) {
+	m := valid()
+	m["RUN_RESERVE_USD_PER_GB_HOUR"], m["MAX_OPEN_RUNS_PER_KEY"], m["MAX_OPEN_RUNS_PER_ACCOUNT"] = "0.35", "0", "7"
+	if c, err := load(m); err != nil || c == nil || c.RunReserveMicros != 350_000 || c.MaxOpenRunsPerKey != 0 || c.MaxOpenRunsPerAccount != 7 {
+		t.Errorf("%+v %v", c, err)
+	}
+	for key, bad := range map[string][]string{
+		"RUN_RESERVE_USD_PER_GB_HOUR": {"0", "-1", "0.0000001", "abc", "1e12"},
+		"MAX_OPEN_RUNS_PER_KEY":       {"-1", "1.5", "many", "99999999999999999999"},
+		"MAX_OPEN_RUNS_PER_ACCOUNT":   {"-1", "1.5"},
+	} {
+		for _, v := range bad {
+			m := valid()
+			m[key] = v
+			if _, err := load(m); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%s: %v", key, v, err)
+			}
+		}
 	}
 }
 

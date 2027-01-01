@@ -51,11 +51,16 @@ type Config struct {
 	SyncTimeout     time.Duration
 	WorkerInterval  time.Duration
 
-	DefaultRunMaxMicros       int64
-	DefaultSpendLimitMicros   int64
-	AllowFullPermissionActors bool
-	SettleDelays              []time.Duration
-	RunReconcileInterval      time.Duration
+	DefaultRunMaxMicros     int64
+	DefaultSpendLimitMicros int64
+	// RunReserveMicros is what a run reserves at least for each GB of its
+	// memory and each hour between two checks.
+	RunReserveMicros int64
+	// MaxOpenRunsPerKey and MaxOpenRunsPerAccount can be zero for no limit.
+	MaxOpenRunsPerKey, MaxOpenRunsPerAccount int64
+	AllowFullPermissionActors                bool
+	SettleDelays                             []time.Duration
+	RunReconcileInterval                     time.Duration
 
 	BillingEnabled  bool
 	BillingMinCents int64
@@ -97,6 +102,9 @@ func Load(getenv func(string) string) (*Config, error) {
 
 		DefaultRunMaxMicros:       l.usd("DEFAULT_RUN_MAX_USD", 5*money.MicrosPerUSD),
 		DefaultSpendLimitMicros:   l.usd("DEFAULT_SPEND_LIMIT_USD", 50*money.MicrosPerUSD),
+		RunReserveMicros:          l.usd("RUN_RESERVE_USD_PER_GB_HOUR", money.MicrosPerUSD/5),
+		MaxOpenRunsPerKey:         l.integer("MAX_OPEN_RUNS_PER_KEY", 25, 0, 1_000_000),
+		MaxOpenRunsPerAccount:     l.integer("MAX_OPEN_RUNS_PER_ACCOUNT", 100, 0, 1_000_000),
 		AllowFullPermissionActors: l.boolean("ALLOW_FULL_PERMISSION_ACTORS", false),
 		SettleDelays:              l.delays("SETTLE_DELAYS", "10s,1h,24h"),
 		RunReconcileInterval:      l.duration("RUN_RECONCILE_INTERVAL", 15*time.Minute, 10*time.Millisecond),
