@@ -1,0 +1,7 @@
+.factory-scratch/
+.env
+/bin/
+/server
+/migrate
+/keygen
+coverage.out

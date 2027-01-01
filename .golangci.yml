@@ -1,0 +1,24 @@
+version: "2"
+linters:
+  enable:
+    - errcheck
+    - exhaustive
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - rowserrcheck
+    - sqlclosecheck
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.ReadCloser).Close
+    exhaustive:
+      default-signifies-exhaustive: false
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - bodyclose
