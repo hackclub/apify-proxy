@@ -194,7 +194,7 @@ func (s *Service) launch(ctx context.Context, p *Pending, path string, query url
 	ctx, cancel := s.Grace.Record(ctx)
 	defer cancel()
 	if err != nil {
-		if neverSent(err) {
+		if NeverSent(err) {
 			return nil, nil, errors.Join(err, s.settleStart(ctx, p, StateStartFailed, "could not connect"))
 		}
 		s.Log.Error("run start is uncertain", "run", p.ID, "err", err)
@@ -224,8 +224,8 @@ func (s *Service) launch(ctx context.Context, p *Pending, path string, query url
 	return &run, resp, nil
 }
 
-// neverSent reports that the connection failed before any request was sent.
-func neverSent(err error) bool {
+// NeverSent reports that the connection failed before any request was sent.
+func NeverSent(err error) bool {
 	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "dial" {
 		return true
 	}

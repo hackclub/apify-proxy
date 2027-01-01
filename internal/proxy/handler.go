@@ -537,64 +537,6 @@ func redactStorage(m map[string]any) {
 	}
 }
 
-type storageInfo struct {
-	ID        string     `json:"id"`
-	Name      string     `json:"name"`
-	CreatedAt *time.Time `json:"createdAt"`
-}
-
-func (h *Handler) createStorage(c *call) error {
-	if err := c.active(); err != nil {
-		return err
-	}
-	body, err := c.body()
-	if err != nil {
-		return err
-	}
-	b, err := h.fetch(c, http.MethodPost, "/v2/"+c.m.Storage+"s", c.query, body)
-	if err != nil {
-		return err
-	}
-	if b.Status/100 != 2 {
-		writeBuffered(c.w, b)
-		return nil
-	}
-	var s storageInfo
-	if err := apify.DecodeData(b.Body, &s); err != nil {
-		return err
-	}
-	taken := fail(http.StatusConflict, "storage-name-not-available", "This storage name is not available. Choose another name.")
-	_, access, err := h.tenants.Storage(c.ctx, c.id.AccountID, c.m.Storage, s.ID)
-	if err != nil {
-		return err
-	}
-	// Creating a storage with an existing name returns that storage. One that
-	// is older than this request and has no recorded owner belongs to the
-	// shared account or to someone else.
-	if access != tenant.Owner && !s.isNew(b.Header) {
-		return taken
-	}
-	snapshot := map[string]any{"id": s.ID, "name": s.Name, "createdAt": s.CreatedAt}
-	if s.Name == "" {
-		snapshot["name"] = nil
-	}
-	err = tenant.AddStorage(c.ctx, h.Store.Pool, c.id.AccountID, c.m.Storage, s.ID, s.Name, nil, snapshot)
-	if errors.Is(err, tenant.ErrForeign) || errors.Is(err, store.ErrConflict) {
-		return taken
-	}
-	if err != nil {
-		return err
-	}
-	writeBuffered(c.w, b)
-	return nil
-}
-
-// isNew compares two upstream clocks: the creation time and the Date header.
-func (s *storageInfo) isNew(h http.Header) bool {
-	now, err := http.ParseTime(h.Get("Date"))
-	return err == nil && s.CreatedAt != nil && now.Sub(*s.CreatedAt) < 10*time.Second
-}
-
 func (h *Handler) listStorages(c *call) error {
 	q, _ := url.ParseQuery(c.query)
 	page, err := parsePage(q)

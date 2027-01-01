@@ -304,7 +304,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case "store":
 		data(w, 200, map[string]any{"items": []any{}})
 	case "users":
-		data(w, 200, map[string]any{"id": "sharedUser", "email": "shared@example.com", "proxy": map[string]any{"password": "proxy-password-example"}})
+		data(w, 200, map[string]any{"id": "sharedUser", "username": "shared", "email": "shared@example.com", "proxy": map[string]any{"password": "proxy-password-example"}})
 	case "actors", "acts":
 		s.actor(w, r, seg, body)
 	case "actor-tasks":
@@ -473,6 +473,8 @@ func (s *Server) storageHTTP(w http.ResponseWriter, r *http.Request, seg []strin
 	}
 	if seg[2] == "" {
 		name := r.URL.Query().Get("name")
+		// Apify documents status 200 for a storage that exists already. The
+		// fake does not tell the difference, so that nothing depends on it.
 		for _, st := range s.storages {
 			if name != "" && st.Kind == kind && st.Name == name {
 				data(w, 201, describe(st))
@@ -483,6 +485,13 @@ func (s *Server) storageHTTP(w http.ResponseWriter, r *http.Request, seg []strin
 		return
 	}
 	st := s.storages[seg[2]]
+	if name, ok := strings.CutPrefix(seg[2], "shared~"); ok && name != "" {
+		for _, named := range s.storages {
+			if named.Kind == kind && named.Name == name {
+				st = named
+			}
+		}
+	}
 	if st == nil || st.Kind != kind {
 		Fail(w, 404, "record-not-found")
 		return

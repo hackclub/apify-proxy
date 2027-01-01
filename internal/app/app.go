@@ -241,6 +241,7 @@ func (a *App) cleanUp(ctx context.Context) error {
 	for _, sql := range []string{
 		"DELETE FROM cache_entries WHERE state = 'dead' AND created_at < now() - interval '1 day'",
 		"DELETE FROM resource_grants WHERE expires_at < now()",
+		"DELETE FROM storage_claims WHERE expires_at < now()",
 	} {
 		_, err := a.store.Pool.Exec(ctx, sql)
 		errs = append(errs, err)
