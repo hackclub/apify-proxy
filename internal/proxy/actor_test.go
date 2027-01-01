@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/hackclub/apify-proxy/internal/fakeapify"
-	"github.com/hackclub/apify-proxy/internal/store"
 	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
@@ -20,9 +19,9 @@ var readers = map[string]struct{ id, name string }{
 }
 
 // actorReader returns a caller who may read both Actors.
-func actorReader(e *env, tweak ...func(*store.NewAccount)) *caller {
+func actorReader(e *env) *caller {
 	e.t.Helper()
-	c := e.caller("Example Robotics", tweak...)
+	c := e.caller("Example Robotics")
 	if err := tenant.Grant(e.ctx, e.store.Pool, c.account, tenant.GrantActor, "actPrivate1"); err != nil {
 		e.t.Fatal(err)
 	}

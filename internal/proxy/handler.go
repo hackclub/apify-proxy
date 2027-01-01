@@ -213,8 +213,8 @@ func (h *Handler) actor(c *call, ident string) (*apify.Actor, error) {
 	return a, nil
 }
 
-// readActor sends the details of an Actor, or what is at rest below it, without
-// the settings of its versions. The routes of the versions are denied too.
+// readActor sends the details of an Actor, or of what the path rest names below
+// it, without the settings of its versions. Their own routes are denied too.
 func (h *Handler) readActor(c *call, rest string, edit func(map[string]any)) error {
 	a, err := h.actor(c, c.m.Actor)
 	if err != nil {
