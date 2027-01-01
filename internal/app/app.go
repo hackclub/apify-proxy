@@ -86,7 +86,7 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintln(w, "This is an Apify proxy. Use it as the base URL of an Apify client, or connect an agent to the MCP server at /mcp.")
 	})
-	a.handler = logx.Requests(log, mux)
+	a.handler = logx.Requests(log, proxy.Strict(mux))
 	return a, nil
 }
 

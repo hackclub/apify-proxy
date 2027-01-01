@@ -79,6 +79,7 @@ func fail(status int, kind, message string) error { return &failure{status, kind
 var errHidden = fail(http.StatusNotFound, "record-not-found", "The requested record was not found.")
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w = &strictWriter{ResponseWriter: w}
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE")

@@ -14,7 +14,7 @@ import (
 )
 
 // forwarder streams a request to Apify and the response back, unchanged
-// except for credentials, cookies and hop-by-hop headers.
+// except for credentials, cookies, hop-by-hop headers and what strictWriter sets.
 type forwarder struct {
 	client *apify.Client
 	log    *slog.Logger

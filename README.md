@@ -35,6 +35,52 @@ On a machine without HCB, set `BILLING_ENABLED=false`. Accounts then need no org
 - **Health.** `GET /health` answers 200, or 503 when the database is unreachable. Use it for readiness and startup checks. Do not use it for liveness, because a restart does not repair the database.
 - **Stopping.** After SIGTERM the server accepts requests for 3 more seconds, gives open requests and background work 17 more, and exits after 25 at the latest. Allow it 30. A start or transfer that was cut off is looked up after the restart, not sent again.
 
+### Serve the admin site from another hostname
+
+The API returns files that Actors and callers stored, and some of them are web pages. Every `/v2` response has `Content-Security-Policy: sandbox`, so a browser runs no scripts in them and keeps them away from the pages of this service. For a second barrier, serve `/admin/` and `/approve/` from a hostname that has no `/v2`. The server has no setting for this. Your reverse proxy or ingress does it, in front of the same server:
+
+| Hostname | `/admin/`, `/approve/`, `/oauth/` | Everything else, such as `/v2/` and `/mcp` |
+|---|---|---|
+| `api.example.com` | Redirect to `admin.example.com`, with path and query | To the server |
+| `admin.example.com` | To the server | 404 |
+
+For example, with nginx (leave out the TLS settings that you have already):
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name api.example.com;
+  client_max_body_size 0;
+  location ~ ^/(admin|approve|oauth)/ { return 302 https://admin.example.com$request_uri; }
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 1h;
+  }
+}
+server {
+  listen 443 ssl;
+  server_name admin.example.com;
+  location ~ ^/(admin|approve|oauth)/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+  }
+  location / { return 404; }
+}
+```
+
+- **Keep `PUBLIC_URL=https://api.example.com`**, and the redirect URL at HCB as it is. Clients get `PUBLIC_URL` as their base URL. Links to `/approve/` and the answers of HCB also go there first, and the redirect takes them to the admin hostname.
+- **Redirect, do not proxy, these paths on the API hostname.** The sign-in cookie belongs to one hostname. A sign-in that starts on `admin.example.com` must also end there.
+- **Pass the `Host` header on.** The server compares it with the `Origin` of a request to refuse requests from other sites.
+- **Do not let clients reach the server directly**, or they can go around these rules.
+- The start page of the admin site derives the address of the MCP server from its own hostname. Give agents `https://api.example.com/mcp` instead.
+
 ### Connect HCB
 
 Billing is on by default: accounts that owe money pay by themselves. The server does not start without the HCB settings unless `BILLING_ENABLED=false`. Then usage is recorded, but no money moves.
@@ -110,6 +156,7 @@ Structured results have the same shape as those of Apify's server, and each tool
 - **Isolation.** Other accounts' runs and storages look like they do not exist. Lists show only the caller's own. Private Actors and saved tasks of the shared account need a grant on the admin site. Actors run with limited permissions unless `ALLOW_FULL_PERMISSION_ACTORS=true`, because a full-permission run can read everything in the shared account.
 - **Shared storage IDs.** The proxy checks IDs in requests, not inside run input. An Actor whose input names a storage ID of the shared account may be able to read it, so treat storage IDs as secrets.
 - **Sync endpoints** answer 408 if the result has not started downloading by `SYNC_TIMEOUT`. A run that already started continues and is billed. A retry can find it if caching is enabled. Downloads can continue past the deadline.
+- **In a browser.** Every `/v2` response has `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, also in place of what Apify sends. A stored web page opens, but its scripts and forms do not work. Downloads and requests from scripts are not affected.
 - **Not supported.** Anything that affects the whole shared account: building or editing Actors, schedules, webhooks, account settings, and the `method` query parameter. [`internal/policy/testdata/routes.txt`](internal/policy/testdata/routes.txt) lists every operation.
 - **Deleting a run** works once its cost is final, normally a day after it ends. The last delay in `SETTLE_DELAYS` sets that wait.
 
@@ -127,4 +174,4 @@ Storage and API traffic have no price per run at Apify, so the owner of the shar
 
 ## Develop
 
-`make test` uses Bash, `flock`, Python 3 and local Postgres binaries. It stops Postgres after the suite and keeps its data directory for reuse. Alternatively, set `TEST_DATABASE_URL` to a Postgres URL for a test user that can create databases. Each test gets a separate database. `make lint` needs `golangci-lint` v2 and `nilaway`. See [AGENTS.md](AGENTS.md) for the rules that keep the money right.
+`make test` uses Bash, `flock`, Python 3 and local Postgres binaries. It stops Postgres after the suite and keeps its data directory for reuse. Alternatively, set `TEST_DATABASE_URL` to a Postgres URL for a test user that can create databases. Each test gets a separate database. One test opens a page in a headless browser. It is skipped unless `TEST_BROWSER` is the path of Chrome or Chromium. `make lint` needs `golangci-lint` v2 and `nilaway`. See [AGENTS.md](AGENTS.md) for the rules that keep the money right.
