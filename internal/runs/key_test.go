@@ -195,7 +195,7 @@ func TestReopenedRunStaysWithinTheLimitOfItsKey(t *testing.T) {
 	if _, err := e.Resurrect(e.ctx, id, s.KeyID, 5_000_000, 0); !errors.Is(err, ErrKeyLimit) {
 		t.Errorf("resurrect: %v", err)
 	}
-	if err := e.Reopen(e.ctx, id, s.KeyID); !errors.Is(err, ErrKeyLimit) {
+	if err := e.Reopen(e.ctx, id, s.KeyID, 5_000_000); !errors.Is(err, ErrKeyLimit) {
 		t.Errorf("reopen: %v", err)
 	}
 }
@@ -210,10 +210,10 @@ func TestLimitedKeyCannotSpendThroughAnotherKeysRun(t *testing.T) {
 	if _, err := e.Resurrect(e.ctx, id, s.KeyID, 5_000_000, 0); !errors.Is(err, ErrOtherKey) {
 		t.Errorf("%v", err)
 	}
-	if err := e.Reopen(e.ctx, id, s.KeyID); !errors.Is(err, ErrOtherKey) {
+	if err := e.Reopen(e.ctx, id, s.KeyID, 5_000_000); !errors.Is(err, ErrOtherKey) {
 		t.Errorf("%v", err)
 	}
-	if err := e.Reopen(e.ctx, id, open.KeyID); err != nil {
+	if err := e.Reopen(e.ctx, id, open.KeyID, 5_000_000); err != nil {
 		t.Errorf("the key itself: %v", err)
 	}
 }

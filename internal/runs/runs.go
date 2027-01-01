@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,6 +43,9 @@ var (
 	ErrOverLimit = errors.New("monthly spend limit reached")
 	// ErrKeyLimit refuses a start that the key's own limit has no room for.
 	ErrKeyLimit = errors.New("spend limit of the key reached")
+	// ErrRunLimit refuses to continue a run that has used up its own limit, or
+	// that may cost more than a run may now.
+	ErrRunLimit = errors.New("charge limit of the run reached")
 	// ErrKeyEnded refuses a start for a key that was revoked or has expired.
 	ErrKeyEnded = errors.New("the key was revoked or has expired")
 	// ErrOtherKey keeps a limited key from spending on the account of another.
@@ -99,11 +103,11 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 	p := &Pending{Token: token}
 	err = s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		// The lock makes concurrent starts see each other's reservations.
-		budget, err := lockBudget(ctx, tx, spec.AccountID)
+		payer, budget, err := lockBudget(ctx, tx, spec.AccountID)
 		if err != nil {
 			return err
 		}
-		spent, err := MonthSpend(ctx, tx, spec.AccountID, "")
+		spent, err := MonthSpend(ctx, tx, payer, "")
 		if err != nil {
 			return err
 		}
@@ -385,7 +389,12 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker
 
 // Reopen marks a run as running before an operation that keeps it going, so
 // that a crash in between cannot hide the extra cost. The key is the caller's.
-func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
+//
+// Apify keeps the charge limit that the run had, so the proxy cannot lower it
+// here as Resurrect does. A run that ended gets its whole limit back, which has
+// to fit what the month, the key and runMax have room for now. A run that is
+// still going holds its limit already. It only needs something left to spend.
+func (s *Service) Reopen(ctx context.Context, apifyRunID, key string, runMax int64) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var row, account, owner string
 		err := tx.QueryRow(ctx, "SELECT id, account_id, coalesce(api_key_id::text, '') FROM runs WHERE apify_run_id = $1", apifyRunID).
@@ -393,32 +402,57 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 		if err != nil {
 			return store.Translate(err)
 		}
-		if _, err := lockBudget(ctx, tx, account); err != nil {
+		account, budget, err := lockBudget(ctx, tx, account)
+		if err != nil {
 			return err
 		}
 		if err := ownKey(ctx, tx, key, owner); err != nil {
 			return err
 		}
-		var state string
-		var hold int64
-		err = tx.QueryRow(ctx, "SELECT state, greatest(reserved_micros, observed_micros, cost_micros) FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&state, &hold)
+		var reserved, known int64
+		var again bool
+		// The cost of a run from an earlier month counts for this one from now
+		// on, so it has to fit too.
+		err = tx.QueryRow(ctx, `SELECT reserved_micros, greatest(observed_micros, cost_micros), state = 'finished' OR counted_at < date_trunc('month', now(), 'UTC')
+			FROM runs WHERE id = $1 FOR UPDATE`, row).Scan(&reserved, &known, &again)
 		if err != nil {
 			return err
 		}
-		// The limit of the run counts again, but the key may have spent the
-		// rest of its own since the run ended.
+		others, err := MonthSpend(ctx, tx, account, row)
+		if err != nil {
+			return err
+		}
 		left, limited, err := keyLeft(ctx, tx, owner, row, false)
 		if err != nil {
 			return err
 		}
-		if limited && state == StateFinished && hold > left {
+		if !limited {
+			left = math.MaxInt64
+		}
+		month := budget - others
+		if again && reserved == 0 {
+			// A run that another run started never had a limit of its own.
+			reserved = max(0, min(known+runMax, month, left))
+		}
+		need := known + 1
+		if again {
+			need = max(need, reserved)
+		}
+		switch {
+		case need > month:
+			return ErrOverLimit
+		case need > left:
 			return ErrKeyLimit
+		case reserved > 0 && known >= reserved:
+			return ErrRunLimit
+		case again && reserved-known > runMax:
+			return ErrRunLimit
 		}
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reopened_at = now(),
-			check_at = now() + make_interval(secs => $2) WHERE id = $1`, row, s.PollEvery.Seconds())
+		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reopened_at = now(), reserved_micros = $3,
+			counted_at = CASE WHEN $4 THEN now() ELSE counted_at END, check_at = now() + make_interval(secs => $2) WHERE id = $1`, row, s.PollEvery.Seconds(), reserved, again)
 		return err
 	})
 }

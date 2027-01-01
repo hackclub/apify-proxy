@@ -25,6 +25,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/secret"
 	"github.com/hackclub/apify-proxy/internal/store"
 )
@@ -250,6 +251,7 @@ func (s *Service) Approve(ctx context.Context, by *billing.Session, id, orgID st
 	if err != nil {
 		return nil, err
 	}
+	working := s.Billing.Working(ctx, org.ID)
 	var out *Request
 	err = s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		r, err := lock(ctx, tx, id)
@@ -267,10 +269,10 @@ func (s *Service) Approve(ctx context.Context, by *billing.Session, id, orgID st
 		if t.MaxMicros > account.SpendLimitMicros {
 			return InputError(fmt.Sprintf("the tokens of this organization may spend at most $%s a month; choose a lower limit or ask the operator to raise it", money.USD(account.SpendLimitMicros)))
 		}
-		if err := s.fits(account, t); err != nil {
+		if err := s.fits(ctx, tx, account, t); err != nil {
 			return err
 		}
-		if err := s.Billing.Connect(ctx, tx, by, org, false); err != nil {
+		if err := s.Billing.Connect(ctx, tx, by, org, working); err != nil {
 			return err
 		}
 		out, err = scanRequest(tx.QueryRow(ctx, `UPDATE token_requests SET status = 'approved', name = $2, max_spend_micros = $3, run_max_micros = $4, ttl_seconds = $5,
@@ -288,19 +290,33 @@ func (s *Service) Approve(ctx context.Context, by *billing.Session, id, orgID st
 	return out, nil
 }
 
-// fits checks the terms against the organization's account.
-func (s *Service) fits(a *store.Account, t *Terms) error {
+// fits checks the terms against the organization's account, which the caller has
+// locked. A token may be allowed more than the month has left, since it can
+// last longer. But one that could not start anything is no use.
+func (s *Service) fits(ctx context.Context, tx pgx.Tx, a *store.Account, t *Terms) error {
 	if a.Status != store.AccountActive {
 		return InputError("the tokens of this organization are suspended; ask the operator")
 	}
-	limit := s.RunMaxMicros
-	if a.RunMaxMicros != nil {
-		limit = *a.RunMaxMicros
-	}
+	limit := s.runLimit(a)
 	if t.RunMaxMicros != nil && *t.RunMaxMicros > limit {
 		return InputError(fmt.Sprintf("one run may cost at most $%s here; choose a lower limit per run", money.USD(limit)))
 	}
+	month, err := runs.MonthBudget(ctx, tx, a.ID)
+	if err != nil {
+		return err
+	}
+	if month.LeftMicros == 0 {
+		return InputError(fmt.Sprintf("the tokens of this organization have no room left in their shared monthly limit of $%s, so a new one could not start anything before %s (UTC); ask the operator to raise the limit",
+			money.USD(month.LimitMicros), month.ResetsAt.UTC().Format(time.DateOnly)))
+	}
 	return nil
+}
+
+func (s *Service) runLimit(a *store.Account) int64 {
+	if a.RunMaxMicros != nil {
+		return *a.RunMaxMicros
+	}
+	return s.RunMaxMicros
 }
 
 // Deny closes a request. This needs no sign-in, since it gives nothing away.
@@ -367,44 +383,63 @@ func (t *Terms) key(account string) store.NewKey {
 
 // Created is a token that an operator made.
 type Created struct {
-	*store.APIKey
-	Plain   string
+	ID, Name, Plain string
+	// Account is the one that all tokens of the organization share.
+	Account string
 	OrgName string
-	// RaisedToMicros is the account's new monthly limit when it had to grow,
-	// or else zero.
+	// RaisedToMicros is the account's new monthly limit if the operator raised
+	// it, or else zero.
 	RaisedToMicros int64
 }
 
-// Create makes a token for a connected organization.
-func (s *Service) Create(ctx context.Context, orgID string, a Ask) (*Created, error) {
+// Create makes a token for an organization that the signed-in operator may pay
+// from. All tokens of the organization share its monthly limit, so that only
+// grows when the operator gives a new one in monthly.
+func (s *Service) Create(ctx context.Context, by *billing.Session, orgID string, a Ask, monthly json.Number) (*Created, error) {
 	t, err := a.terms()
 	if err != nil {
 		return nil, err
 	}
-	org, err := s.Billing.Connected(ctx, orgID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, InputError("connect this HCB organization first")
+	var raise int64
+	if monthly != "" {
+		if raise, err = money.ParseUSD(monthly.String()); err != nil || raise < t.MaxMicros {
+			return nil, InputError("monthly_limit_usd must be a USD amount that is not below max_limit_usd")
+		}
 	}
+	org, err := s.Billing.Payer(ctx, by, orgID)
 	if err != nil {
 		return nil, err
 	}
+	working := s.Billing.Working(ctx, org.ID)
 	out := &Created{OrgName: org.Name}
 	err = s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		account, err := store.TokenAccount(ctx, tx, org.ID, clean(org.Name, maxName), s.SpendLimitMicros)
 		if err != nil {
 			return err
 		}
-		if err := s.fits(account, t); err != nil {
-			return err
+		if raise > 0 && raise < account.SpendLimitMicros {
+			return InputError(fmt.Sprintf("the monthly limit is $%s already; lower it on the page of the account", money.USD(account.SpendLimitMicros)))
 		}
-		if t.MaxMicros > account.SpendLimitMicros {
-			out.RaisedToMicros = t.MaxMicros
-			if _, err := tx.Exec(ctx, "UPDATE accounts SET spend_limit_micros = $2, updated_at = now() WHERE id = $1", account.ID, t.MaxMicros); err != nil {
+		if raise > account.SpendLimitMicros {
+			out.RaisedToMicros = raise
+			if _, err := tx.Exec(ctx, "UPDATE accounts SET spend_limit_micros = $2, updated_at = now() WHERE id = $1", account.ID, raise); err != nil {
 				return err
 			}
+		} else if t.MaxMicros > account.SpendLimitMicros {
+			return InputError(fmt.Sprintf("all tokens of this organization together may spend at most $%s a month; choose a lower limit, or raise the monthly limit too", money.USD(account.SpendLimitMicros)))
 		}
-		out.APIKey, out.Plain, err = store.IssueKey(ctx, tx, t.key(account.ID))
-		return err
+		if err := s.fits(ctx, tx, account, t); err != nil {
+			return err
+		}
+		if err := s.Billing.Connect(ctx, tx, by, org, working); err != nil {
+			return err
+		}
+		k, plain, err := store.IssueKey(ctx, tx, t.key(account.ID))
+		if err != nil {
+			return err
+		}
+		out.ID, out.Name, out.Plain, out.Account = k.ID, k.Name, plain, account.ID
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -490,15 +525,51 @@ func (s *Service) View(r *Request) map[string]any {
 	return v
 }
 
-// Organizations describes the choices of a signed-in person.
+// Organizations describes the choices of a signed-in person, with the monthly
+// budget that the tokens of each organization share.
 func (s *Service) Organizations(ctx context.Context, by *billing.Session) ([]map[string]any, error) {
 	all, err := s.Billing.Organizations(ctx, by)
 	if err != nil {
 		return nil, err
 	}
+	resets, err := runs.NextMonth(ctx, s.Store.Pool)
+	if err != nil {
+		return nil, err
+	}
 	out := []map[string]any{}
 	for _, m := range all {
-		out = append(out, map[string]any{"id": m.ID, "name": clean(m.Name, maxName), "slug": clean(m.Slug, maxName), "problem": m.Problem, "balance_cents": m.BalanceCents})
+		v := map[string]any{"id": m.ID, "name": clean(m.Name, maxName), "slug": clean(m.Slug, maxName), "problem": m.Problem, "balance_cents": m.BalanceCents, "budget": nil}
+		if m.Problem == "" {
+			if v["budget"], err = s.budget(ctx, m.ID, resets); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, v)
 	}
 	return out, nil
+}
+
+// budget describes what the tokens of an organization can spend now.
+func (s *Service) budget(ctx context.Context, org string, resets time.Time) (map[string]any, error) {
+	// This is what an organization starts with.
+	month, run, suspended := &runs.Budget{LimitMicros: s.SpendLimitMicros, LeftMicros: s.SpendLimitMicros, ResetsAt: resets}, s.RunMaxMicros, false
+	a, err := s.Store.TokenAccount(ctx, org)
+	if err == nil {
+		run, suspended = s.runLimit(a), a.Status != store.AccountActive
+		month, err = runs.MonthBudget(ctx, s.Store.Pool, a.ID)
+		if month == nil {
+			return nil, err
+		}
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	v := Month(month)
+	v["run_limit_usd"], v["suspended"] = money.USD(run), suspended
+	return v, nil
+}
+
+// Month describes a monthly budget.
+func Month(b *runs.Budget) map[string]any {
+	return map[string]any{"monthly_limit_usd": money.USD(b.LimitMicros), "monthly_available_usd": money.USD(b.LeftMicros), "monthly_resets_at": b.ResetsAt.UTC().Format(time.RFC3339)}
 }

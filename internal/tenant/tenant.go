@@ -37,11 +37,15 @@ const (
 // Tenants answers ownership questions.
 type Tenants struct{ Store *store.Store }
 
+// fromPool is an SQL condition: one-off tokens may also use the private Actors
+// and tasks that an operator granted to the account they belong to.
+const fromPool = `(kind IN ('actor', 'task') AND account_id = (SELECT pool_id FROM accounts WHERE id = $1))`
+
 // Granted reports whether the account holds a live grant.
 func (t *Tenants) Granted(ctx context.Context, account, kind, id string) (bool, error) {
 	var ok bool
 	err := t.Store.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM resource_grants
-		WHERE account_id = $1 AND kind = $2 AND resource_id = $3 AND (expires_at IS NULL OR expires_at > now()))`,
+		WHERE (account_id = $1 OR `+fromPool+`) AND kind = $2 AND resource_id = $3 AND (expires_at IS NULL OR expires_at > now()))`,
 		account, kind, id).Scan(&ok)
 	return ok, err
 }
@@ -267,7 +271,7 @@ func (t *Tenants) ActorIDs(ctx context.Context, account string) ([]string, error
 
 // GrantedIDs returns the live grants of one kind.
 func (t *Tenants) GrantedIDs(ctx context.Context, account, kind string) ([]string, error) {
-	rows, err := t.Store.Pool.Query(ctx, `SELECT resource_id FROM resource_grants WHERE account_id = $1 AND kind = $2
+	rows, err := t.Store.Pool.Query(ctx, `SELECT DISTINCT resource_id FROM resource_grants WHERE (account_id = $1 OR `+fromPool+`) AND kind = $2
 		AND (expires_at IS NULL OR expires_at > now()) ORDER BY resource_id`, account, kind)
 	if err != nil {
 		return nil, err

@@ -31,8 +31,8 @@ const (
 // this person move money out of each. HCB returns all of them at once; the list
 // has no pages.
 //
-// HCB allows transfers to managers of the organization or of one above it, and
-// to its own admins. Nothing in the list says which person the token belongs
+// With the scopes that the proxy has, HCB allows transfers only to managers of
+// the organization or of one above it. Its own admins get no exception. Nothing in the list says which person the token belongs
 // to, and asking needs another scope. But HCB shows a birthday only to the
 // person themself, even when it is empty, so the key marks the right entry. If
 // that ever changes the role is unknown, and nobody can pay.
@@ -45,7 +45,6 @@ func (c *Client) Memberships(ctx context.Context, access string) ([]Member, erro
 		Playground bool   `json:"playground_mode"`
 		Users      []struct {
 			Role     string          `json:"role"`
-			Admin    bool            `json:"admin"`
 			Birthday json.RawMessage `json:"birthday"`
 		} `json:"users"`
 	}
@@ -64,9 +63,7 @@ func (c *Client) Memberships(ctx context.Context, access string) ([]Member, erro
 				continue
 			}
 			self++
-			if roles[r.ID] = u.Role; u.Admin {
-				roles[r.ID] = managerRole
-			}
+			roles[r.ID] = u.Role
 		}
 		if self != 1 {
 			roles[r.ID] = ""

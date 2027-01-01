@@ -35,11 +35,15 @@ func TestMemberships(t *testing.T) {
 		body string
 		want map[string]string
 	}{
-		"none":    {`[]`, map[string]string{}},
-		"manager": {"[" + org("a", "", other+`,{"role":"manager","birthday":null}`) + "]", map[string]string{"a": ""}},
-		"member":  {"[" + org("a", "", other+`,{"role":"member","birthday":"2000-01-01"}`) + "]", map[string]string{"a": NotManager}},
-		"reader":  {"[" + org("a", "", `{"role":"reader","birthday":null}`) + "]", map[string]string{"a": NotManager}},
-		"admin":   {"[" + org("a", "", `{"role":"reader","admin":true,"birthday":null}`) + "]", map[string]string{"a": ""}},
+		"none":                 {`[]`, map[string]string{}},
+		"manager":              {"[" + org("a", "", other+`,{"role":"manager","birthday":null}`) + "]", map[string]string{"a": ""}},
+		"member":               {"[" + org("a", "", other+`,{"role":"member","birthday":"2000-01-01"}`) + "]", map[string]string{"a": NotManager}},
+		"reader":               {"[" + org("a", "", `{"role":"reader","birthday":null}`) + "]", map[string]string{"a": NotManager}},
+		"admin":                {"[" + org("a", "", `{"role":"reader","admin":true,"birthday":null}`) + "]", map[string]string{"a": NotManager}},
+		"admin without a role": {"[" + org("a", "", `{"admin":true,"birthday":null}`) + "]", map[string]string{"a": NoRole}},
+		"admin and manager":    {"[" + org("a", "", `{"role":"manager","admin":true,"birthday":null}`) + "]", map[string]string{"a": ""}},
+		"admin below a manager": {"[" + org("child", `,"parent_id":"top"`, `{"role":"reader","admin":true,"birthday":null}`) + "," + org("top", "", `{"role":"reader","admin":true,"birthday":null}`) + "]",
+			map[string]string{"child": NotManager, "top": NotManager}},
 		// Someone else being a manager proves nothing.
 		"no marker":   {"[" + org("a", "", other) + "]", map[string]string{"a": NoRole}},
 		"two markers": {"[" + org("a", "", `{"role":"manager","birthday":null},{"role":"manager","birthday":null}`) + "]", map[string]string{"a": NoRole}},

@@ -145,7 +145,7 @@ func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		page(http.StatusOK, "Connected", "Connected to "+strings.Join(names, ", ")+". You can close this page.")
-	case errors.Is(err, billing.ErrBadState), errors.Is(err, billing.ErrWrongOrg), errors.Is(err, billing.ErrScopes):
+	case errors.Is(err, billing.ErrBadState), errors.Is(err, billing.ErrWrongOrg), errors.Is(err, billing.ErrScopes), errors.Is(err, billing.ErrCannotPay):
 		page(http.StatusBadRequest, "Not connected", err.Error()+".")
 	default:
 		a.log.Error("HCB connection failed", "err", err)

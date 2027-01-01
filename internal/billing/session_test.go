@@ -65,7 +65,7 @@ func TestSessionListsAndConnectsOrganizations(t *testing.T) {
 	a := e.account("Alpha", "org_child1", 5_000_000)
 	org, err := e.Payer(e.ctx, s, "org_child1")
 	e.must(err)
-	e.must(e.Store.InTx(e.ctx, func(tx pgx.Tx) error { return e.Connect(e.ctx, tx, s, org, true) }))
+	e.must(e.Store.InTx(e.ctx, func(tx pgx.Tx) error { return e.Connect(e.ctx, tx, s, org, "") }))
 	// The choice pays at once, with no second sign-in.
 	e.sweep()
 	if n := len(e.fake.Transfers()); n != 1 || e.num("SELECT sum(amount_micros) FROM ledger_entries WHERE account_id = $1", a) != 0 {
@@ -73,8 +73,8 @@ func TestSessionListsAndConnectsOrganizations(t *testing.T) {
 	}
 	// Signing out keeps what pays.
 	e.must(e.EndSession(e.ctx, s))
-	if _, err := e.Connected(e.ctx, "child-one"); err != nil {
-		t.Error(err)
+	if e.Working(e.ctx, "org_child1") == "" {
+		t.Error("nothing pays any more")
 	}
 	if s, err := e.Session(e.ctx, cookie, ""); s != nil || err != nil {
 		t.Errorf("signed out: %v %v", s, err)
@@ -160,7 +160,7 @@ func TestExpiredSession(t *testing.T) {
 	if got, err := e.Session(e.ctx, cookie, ""); got != nil || err != nil {
 		t.Errorf("%v %v", got, err)
 	}
-	err = e.Store.InTx(e.ctx, func(tx pgx.Tx) error { return e.Connect(e.ctx, tx, s, org, true) })
+	err = e.Store.InTx(e.ctx, func(tx pgx.Tx) error { return e.Connect(e.ctx, tx, s, org, "") })
 	if !errors.Is(err, ErrSignedOut) {
 		t.Error(err)
 	}
@@ -185,23 +185,50 @@ func TestConnectKeepsAWorkingConnection(t *testing.T) {
 	e.must(e.link(PurposeTransfer, e.text("SELECT id::text FROM accounts"), "owner"))
 	old := e.text("SELECT id::text FROM hcb_connections")
 	_, s := e.signIn(e.request("one"), "owner")
-	connect := func(replace bool) string {
+	connect := func(keep string) string {
 		org := &hcb.Org{ID: "org_child1", Slug: "child-one", Name: "Child One"}
-		e.must(e.Store.InTx(e.ctx, func(tx pgx.Tx) error { return e.Connect(e.ctx, tx, s, org, replace) }))
+		e.must(e.Store.InTx(e.ctx, func(tx pgx.Tx) error { return e.Connect(e.ctx, tx, s, org, keep) }))
 		if n := e.num("SELECT count(*) FROM hcb_connection_orgs WHERE org_id = 'org_child1'"); n != 1 {
 			t.Errorf("%d connections", n)
 		}
 		return e.text("SELECT connection_id::text FROM hcb_connection_orgs WHERE org_id = 'org_child1'")
 	}
-	if connect(false) != old {
+	if got := e.Working(e.ctx, "org_child1"); got != old || connect(got) != old {
 		t.Error("the working connection was replaced")
 	}
+	// It may have stopped working since the check.
 	e.exec("UPDATE hcb_connections SET status = 'invalid' WHERE id = $1", old)
-	if connect(false) == old {
+	if connect(old) == old {
 		t.Error("the broken connection stayed")
 	}
-	if connect(true) == old || e.text("SELECT status FROM hcb_connections WHERE id = $1", old) != "removed" {
+	if e.text("SELECT status FROM hcb_connections WHERE id = $1", old) != "removed" {
 		t.Error("the old connection still has tokens")
+	}
+}
+
+// A connection that HCB no longer lets pay is not kept for a new choice.
+func TestWorkingConnectionIsCheckedAtHCB(t *testing.T) {
+	e := newEnv(t)
+	a := e.account("Alpha", "org_child1", 0)
+	if got := e.Working(e.ctx, "org_child1"); got != "" {
+		t.Error(got)
+	}
+	e.must(e.link(PurposeTransfer, a, "owner"))
+	if e.Working(e.ctx, "org_child1") == "" {
+		t.Error("a manager's connection does not count")
+	}
+	e.fake.SetRole("owner", "org_child1", fakehcb.Reader)
+	if e.Working(e.ctx, "org_child1") != "" {
+		t.Error("a reader's connection counts")
+	}
+	e.fake.Change(func() { e.fake.Admins = map[string]bool{"owner": true} })
+	if e.Working(e.ctx, "org_child1") != "" {
+		t.Error("a reader's connection counts because they work at HCB")
+	}
+	e.fake.SetRole("owner", "org_child1", fakehcb.Manager)
+	e.fake.RevokeAll()
+	if e.Working(e.ctx, "org_child1") != "" {
+		t.Error("a revoked connection counts")
 	}
 }
 

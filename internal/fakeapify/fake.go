@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -459,7 +461,8 @@ func (s *Server) storageHTTP(w http.ResponseWriter, r *http.Request, seg []strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	describe := func(st *Storage) map[string]any {
-		m := map[string]any{"id": st.ID, "userId": "sharedUser", "createdAt": st.Created, "itemCount": 1, "urlSigningSecretKey": "signing-secret-example"}
+		m := map[string]any{"id": st.ID, "userId": "sharedUser", "createdAt": st.Created, "itemCount": 1, "urlSigningSecretKey": "signing-secret-example",
+			"schema": map[string]any{"fields": "example"}, "fields": []string{"title", "meta/url", "tags/0/name", "tags/1/name", "0/odd"}}
 		if st.Name != "" {
 			m["name"] = st.Name
 		}
@@ -500,11 +503,18 @@ func (s *Server) storageHTTP(w http.ResponseWriter, r *http.Request, seg []strin
 		st.Items = string(body)
 		data(w, 201, map[string]any{})
 	case seg[3] == "items":
-		var items []json.RawMessage
+		items := []json.RawMessage{}
 		_ = json.Unmarshal([]byte(st.Items), &items)
-		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n < len(items) {
-			items = items[:n]
+		total := len(items)
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		items = items[min(offset, total):]
+		limit := "250000"
+		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
+			items, limit = items[:min(n, len(items))], strconv.Itoa(n)
 		}
+		w.Header().Set("X-Apify-Pagination-Total", strconv.Itoa(total))
+		w.Header().Set("X-Apify-Pagination-Offset", strconv.Itoa(offset))
+		w.Header().Set("X-Apify-Pagination-Limit", limit)
 		w.Header().Set("X-Apify-Pagination-Count", strconv.Itoa(len(items)))
 		if r.URL.Query().Get("format") == "csv" {
 			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
@@ -516,6 +526,24 @@ func (s *Server) storageHTTP(w http.ResponseWriter, r *http.Request, seg []strin
 			items = []json.RawMessage{}
 		}
 		_ = json.NewEncoder(w).Encode(items)
+	case seg[3] == "keys":
+		keys := slices.Sorted(maps.Keys(st.Records))
+		after, limit := r.URL.Query().Get("exclusiveStartKey"), 1000
+		keys = slices.DeleteFunc(keys, func(k string) bool { return k <= after })
+		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
+			limit = n
+		}
+		v := map[string]any{"limit": limit, "isTruncated": len(keys) > limit, "exclusiveStartKey": after, "nextExclusiveStartKey": nil}
+		if len(keys) > limit {
+			keys = keys[:limit]
+			v["nextExclusiveStartKey"] = keys[limit-1]
+		}
+		items := []any{}
+		for _, k := range keys {
+			items = append(items, map[string]any{"key": k, "size": len(st.Records[k]), "recordPublicUrl": "https://api.example.com/signed"})
+		}
+		v["items"], v["count"] = items, len(items)
+		data(w, 200, v)
 	case seg[3] == "records" && seg[4] != "":
 		switch r.Method {
 		case "PUT", "POST":

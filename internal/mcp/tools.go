@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"time"
 
 	"github.com/hackclub/apify-proxy/internal/approve"
 	"github.com/hackclub/apify-proxy/internal/billing"
@@ -112,6 +113,9 @@ func (s *Server) call(c *call) (object, error) {
 	words, ok := tokens.Explain(err)
 	if e, is := errors.AsType[toolError](err); is {
 		words, ok = string(e), true
+	}
+	if e, is := errors.AsType[*apiError](err); is {
+		words, ok = e.message, true
 	}
 	if !ok {
 		if c.ctx.Err() == nil {
@@ -369,17 +373,21 @@ func (s *Server) tokenStatus(c *call, args json.RawMessage) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := object{"name": k.Name, "status": k.Status, "max_limit_usd": nil, "per_run_limit_usd": nil, "spent_usd": money.USD(k.SpentMicros), "held_usd": money.USD(k.HeldMicros),
-		"remaining_usd": nil, "organization": k.Organization, "expires_at": nil}
+	v := tokens.Month(&k.Month)
+	maps.Copy(v, object{"name": k.Name, "status": k.Status, "max_limit_usd": nil, "per_run_limit_usd": money.USD(k.RunMaxMicros), "next_run_limit_usd": money.USD(k.NextRunMicros()),
+		"billed_usd": money.USD(k.BilledMicros), "unbilled_usd": money.USD(k.UnbilledMicros), "spent_usd": money.USD(k.SpentMicros), "held_usd": money.USD(k.HeldMicros),
+		"remaining_usd": nil, "organization": k.Organization, "expires_at": nil})
 	words := fmt.Sprintf("The token is %s. It has spent $%s and has no limit of its own.", k.Status, money.USD(k.SpentMicros))
 	if k.MaxMicros != nil {
 		v["max_limit_usd"], v["remaining_usd"] = money.USD(*k.MaxMicros), money.USD(k.LeftMicros())
 		words = fmt.Sprintf("The token is %s. It has spent $%s of $%s, open runs hold $%s, and $%s is left.",
 			k.Status, money.USD(k.SpentMicros), money.USD(*k.MaxMicros), money.USD(k.HeldMicros), money.USD(k.LeftMicros()))
 	}
-	if k.RunMaxMicros != nil {
-		v["per_run_limit_usd"] = money.USD(*k.RunMaxMicros)
+	if k.UnbilledMicros > 0 {
+		words += fmt.Sprintf(" Its runs cost $%s more than the limit, which the organization does not pay.", money.USD(k.UnbilledMicros))
 	}
+	words += fmt.Sprintf(" All tokens and keys of the account share $%s a month, of which $%s is available until %s (UTC). One run may cost at most $%s, and the next one $%s.",
+		money.USD(k.Month.LimitMicros), money.USD(k.Month.LeftMicros), k.Month.ResetsAt.UTC().Format(time.DateOnly), money.USD(k.RunMaxMicros), money.USD(k.NextRunMicros()))
 	if k.ExpiresAt != nil {
 		v["expires_at"] = k.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
 	}

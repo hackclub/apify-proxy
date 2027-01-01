@@ -58,6 +58,9 @@ const (
 	KeyExpired   = "expired"
 	KeyRevoked   = "revoked"
 	KeySuspended = "suspended"
+	// KeyMonthOver means that the key has money left but the account, which it
+	// shares with others, has none until next month.
+	KeyMonthOver = "monthly_limit_reached"
 )
 
 // KeyStatus describes a key to whoever holds it.
@@ -65,17 +68,24 @@ type KeyStatus struct {
 	Name   string
 	Status string
 	// MaxMicros is nil for a key without its own limit.
-	MaxMicros    *int64
-	RunMaxMicros *int64
+	MaxMicros *int64
+	// RunMaxMicros is the most that one run may cost, by the key's own limit
+	// or the account's.
+	RunMaxMicros int64
 	// SpentMicros is the known cost. HeldMicros is what open runs may still
 	// cost on top.
 	SpentMicros, HeldMicros int64
-	ExpiresAt               *time.Time
+	// BilledMicros is what the organization was billed so far. It stays within
+	// MaxMicros even if the runs cost more, which UnbilledMicros tells.
+	BilledMicros, UnbilledMicros int64
+	// Month is shared with everything else that the account pays for.
+	Month     Budget
+	ExpiresAt *time.Time
 	// Organization is the name of the HCB organization that pays, if known.
 	Organization string
 }
 
-// LeftMicros is what new runs may cost.
+// LeftMicros is what the key's own limit leaves for new runs.
 func (k *KeyStatus) LeftMicros() int64 {
 	if k.MaxMicros == nil {
 		return 0
@@ -83,25 +93,50 @@ func (k *KeyStatus) LeftMicros() int64 {
 	return max(0, *k.MaxMicros-k.SpentMicros-k.HeldMicros)
 }
 
+// NextRunMicros is what a run may cost that starts now.
+func (k *KeyStatus) NextRunMicros() int64 {
+	if k.Status != KeyActive {
+		return 0
+	}
+	n := min(k.RunMaxMicros, k.Month.LeftMicros)
+	if k.MaxMicros != nil {
+		n = min(n, k.LeftMicros())
+	}
+	return n
+}
+
 // Key looks a key up by its plaintext, even one that no longer works.
 func (s *Service) Key(ctx context.Context, plain string) (*KeyStatus, error) {
 	var k KeyStatus
 	var revoked, expired, suspended bool
 	var total int64
-	err := s.Store.Pool.QueryRow(ctx, `SELECT k.name, k.max_spend_micros, k.run_max_micros, k.expires_at, k.revoked_at IS NOT NULL, coalesce(k.expires_at <= now(), false),
-			a.status = 'suspended',
+	var id, payer string
+	var runMax *int64
+	err := s.Store.Pool.QueryRow(ctx, `SELECT k.id::text, a.id::text, k.name, k.max_spend_micros, k.run_max_micros, coalesce(a.run_max_micros, $2), k.expires_at,
+			k.revoked_at IS NOT NULL, coalesce(k.expires_at <= now(), false), a.status = 'suspended',
 			coalesce((SELECT o.name FROM hcb_connection_orgs o WHERE o.org_id = a.hcb_org_id OR o.slug = a.hcb_org_id LIMIT 1), ''),
 			(SELECT coalesce(sum(`+Known+`), 0)::bigint FROM runs WHERE api_key_id = k.id),
 			(SELECT coalesce(sum(`+Spend+`), 0)::bigint FROM runs WHERE api_key_id = k.id)
-		FROM api_keys k JOIN accounts a ON a.id = k.account_id WHERE k.key_hash = $1`, secret.HashAPIKey(plain)).
-		Scan(&k.Name, &k.MaxMicros, &k.RunMaxMicros, &k.ExpiresAt, &revoked, &expired, &suspended, &k.Organization, &k.SpentMicros, &total)
+		FROM api_keys k JOIN accounts o ON o.id = k.account_id JOIN accounts a ON a.id = coalesce(o.pool_id, o.id) WHERE k.key_hash = $1`, secret.HashAPIKey(plain), s.RunMaxMicros).
+		Scan(&id, &payer, &k.Name, &k.MaxMicros, &runMax, &k.RunMaxMicros, &k.ExpiresAt, &revoked, &expired, &suspended, &k.Organization, &k.SpentMicros, &total)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	if runMax != nil {
+		k.RunMaxMicros = min(k.RunMaxMicros, *runMax)
+	}
 	k.HeldMicros = max(0, total-k.SpentMicros)
+	if err := s.Store.Pool.QueryRow(ctx, "SELECT "+Billed+", "+Unbilled, id).Scan(&k.BilledMicros, &k.UnbilledMicros); err != nil {
+		return nil, err
+	}
+	month, err := MonthBudget(ctx, s.Store.Pool, payer)
+	if err != nil {
+		return nil, err
+	}
+	k.Month = *month
 	switch {
 	case revoked:
 		k.Status = KeyRevoked
@@ -111,6 +146,8 @@ func (s *Service) Key(ctx context.Context, plain string) (*KeyStatus, error) {
 		k.Status = KeyExhausted
 	case suspended:
 		k.Status = KeySuspended
+	case k.Month.LeftMicros == 0:
+		k.Status = KeyMonthOver
 	default:
 		k.Status = KeyActive
 	}

@@ -132,7 +132,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	logx.SetAccount(r.Context(), id.AccountID)
+	logx.SetAccount(r.Context(), id.PayerID)
 	m, ok := policy.Classify(r.Method, r.URL.EscapedPath())
 	if !ok {
 		return fail(http.StatusForbidden, "operation-not-allowed", "This proxy does not support this operation.")

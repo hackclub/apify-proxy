@@ -13,6 +13,7 @@ th { font-weight: 600; font-size: .85rem; white-space: nowrap; } .num { text-ali
 form { display: flex; flex-wrap: wrap; gap: .7rem; align-items: end; margin: .7rem 0; } label { display: grid; gap: .2rem; font-size: .85rem; }
 input, select, button { font: inherit; padding: .35rem .6rem; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: inherit; }
 button { cursor: pointer; } button:hover { border-color: var(--accent); } button.main { background: light-dark(#1f5fbf, #2d62b3); border-color: transparent; color: #fff; }
+[hidden] { display: none !important; } .shared { flex-basis: 100%; margin: 0; } .shared:empty { display: none; }
 .row { display: flex; flex-wrap: wrap; gap: .5rem; }
 .stats { display: flex; flex-wrap: wrap; gap: .5rem 2.5rem; margin: 1rem 0; } .stats b { display: block; font-size: 1.3rem; font-variant-numeric: tabular-nums; }
 #message:not(:empty) { margin: 1rem auto 0; max-width: 72rem; padding: .6rem 1rem; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); overflow-wrap: anywhere; }

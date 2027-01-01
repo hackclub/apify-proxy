@@ -69,6 +69,7 @@ const host = {
   organizations: (request_id) => tool("app_list_organizations", { request_id, code }).then((v) => v.organizations),
   decide: (request_id, body) => tool("app_decide_request", { request_id, code, ...body }),
   create: (body) => tool("request_token", body),
+  claim: (request_id, claim_token) => tool("check_token_request", { request_id, claim_token }),
 };
 const server = inApp ? host : web;
 
@@ -78,6 +79,9 @@ let state = null;  // the request, as the server describes it
 let orgs = null;   // the person's organizations, once they have signed in
 let notice = null; // what happened last
 let claim = "";    // the claim secret, if the request began on this page
+let agents = "";   // the claim secret, if an agent began the request
+let handoff = "";  // how giving the token over goes: "", sending, slow, sent, failed
+let can = {};      // what the app's host supports
 const kept = (id) => "claim " + id; // survives the trip to HCB
 
 // run does something slow and shows what went wrong.
@@ -169,6 +173,26 @@ function connectCard() {
       h("li", null, "Approve there, or come back with the code that the page shows.", typed)));
 }
 
+// room explains the monthly limit that an organization's tokens share, and
+// what it leaves of a new one.
+function room(o, max, perRun) {
+  const b = o.budget;
+  if (!b) return { parts: [] };
+  const left = Number(b.monthly_available_usd), cap = Number(b.monthly_limit_usd);
+  const day = new Date(b.monthly_resets_at).toLocaleDateString(undefined, { month: "long", day: "numeric", timeZone: "UTC" });
+  const run = Math.min(max || Infinity, perRun || Number(b.run_limit_usd), left);
+  const row = (name, value) => h("div", null, h("dt", null, name), h("dd", null, value));
+  let problem = "", warning = "";
+  if (b.suspended) problem = "The tokens of " + o.name + " are suspended. The operator of this server must resume them first.";
+  else if (max > cap) problem = "This is more than all tokens of " + o.name + " may spend in a month. Choose a lower limit, or ask the operator of this server to raise the monthly limit.";
+  else if (left <= 0) problem = "The tokens of " + o.name + " have used up their monthly limit, so a new one could not start anything. Wait until " + day + ", or ask the operator of this server to raise the limit.";
+  else if (perRun > Number(b.run_limit_usd)) problem = "One run can cost at most " + usd(b.run_limit_usd) + " here. Choose a lower limit per run.";
+  else if (left < max) warning = "⚠ Only " + usd(left) + " of this can be spent before " + day + ", because all tokens of " + o.name + " share one monthly limit.";
+  return { problem, parts: [
+    h("dl", { class: "budget" }, row("Monthly limit, shared by all its tokens", usd(cap)), row("Available now", usd(left)), row("Resets", day + " (UTC)"), row("Most that one run can cost", usd(run))),
+    (problem || warning) && h("p", { class: problem ? "problem" : null }, problem || warning)] };
+}
+
 function payment(approve, deny) {
   const usable = orgs.filter((o) => !o.problem);
   if (!usable.length) return h("div", { class: "empty" }, h("strong", null, "No organizations available"),
@@ -181,11 +205,15 @@ function payment(approve, deny) {
     usable.length > 1 && h("option", { value: "" }, "select an organization…"),
     usable.map((o) => h("option", { value: o.id }, o.name)),
     orgs.filter((o) => o.problem).map((o) => h("option", { value: o.id, disabled: true }, o.name + " – " + o.problem)));
-  const max = approve.elements.max_limit_usd;
+  const shared = h("div", { class: "shared", "aria-live": "polite" });
+  const max = approve.elements.max_limit_usd, perRun = approve.elements.per_run_limit_usd;
   const update = () => {
     amount.textContent = usd(max.value);
     button.replaceChildren("Approve " + usd(max.value));
     const o = usable.find((x) => x.id === pick.value);
+    const now = o ? room(o, Number(max.value), Number(perRun.value)) : { parts: [] };
+    shared.replaceChildren(...now.parts.filter(Boolean));
+    button.disabled = Boolean(now.problem);
     if (!o) balance.textContent = "";
     else if (o.balance_cents == null) balance.textContent = "Couldn't check " + o.name + "'s balance right now. Make sure it's funded before you proceed.";
     else if (o.balance_cents < Number(max.value) * 100) balance.textContent = "⚠ " + o.name + " has " + usd(o.balance_cents / 100) + ", which does not cover the whole limit. Top up before the token spends it.";
@@ -196,7 +224,7 @@ function payment(approve, deny) {
     h("header", null, h("span", null, "$ Charge"), h("span", null, "pay via HCB")),
     h("div", { class: "money-body" },
       h("div", { class: "payer" }, "Your HCB account", pick, "will be billed"),
-      h("p", null, amount, "at most, as the token is used"), balance),
+      h("p", null, amount, "at most, as the token is used"), balance, shared),
     h("footer", null, deny, button));
   update();
   return box;
@@ -229,40 +257,86 @@ function pending() {
   show(parts);
 }
 
+// The app can speak for the person only if its host passes messages on.
+const canTell = () => Boolean(inApp && can.message && (can.message.text || !Object.keys(can.message).length));
+const approval = () => "I approved the Apify token request " + state.request_id + ". Collect the token with check_token_request.";
+
+function copier(text) {
+  const b = h("button", { type: "button", onclick: async () => {
+    try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Select it and copy"; }
+  } }, "Copy");
+  return b;
+}
+
+// waitingToken is the page between the approval and the token. The way to
+// the token stays open until somebody has collected it.
+function waitingToken() {
+  const show = h("button", { type: "button", class: canTell() ? null : "go", onclick: () => run(show, collect) }, "Show the token here");
+  const tell = h("button", { type: "button", class: "go", disabled: handoff === "sending", onclick: () => run(null, tellAgent) }, handoff === "" || handoff === "sending" ? "Tell the agent" : "Tell the agent again");
+  const news = { sending: ["", "Telling your agent…"], slow: ["", "Your app has not passed the message on yet. It may ask you first."], sent: ["ok", "Your agent knows. It collects the token next."],
+    failed: ["bad", "Your app did not pass the message on to the agent."] }[handoff];
+  const byHand = agents && handoff !== "sent" && handoff !== "sending";
+  return [news && banner(...news),
+    byHand && h("p", null, "Your agent collects the token when it checks the request again. If it has stopped, write to it: ", h("span", { class: "secret" }, approval()), copier(approval())),
+    h("div", { class: "end" }, canTell() && tell, (claim || agents) && show),
+    agents && h("p", { class: "dim" }, "The token can be collected once. If you show it here, the agent cannot collect it, and you must give it to the agent yourself."),
+    claim && inApp && h("p", { class: "dim" }, "The token can be collected once: by the agent, or by you here.")];
+}
+
 function closed() {
   const org = state.organization ? state.organization.name : "Your organization";
+  const here = inApp || claim;
   const text = {
-    approved: ["Approved", org + " pays at most " + usd(state.max_limit_usd) + ". " + (inApp ? "Your agent can collect the token now." : "You can close this page. Your agent collects the token.")],
+    approved: ["Approved", org + " pays at most " + usd(state.max_limit_usd) + "." + (here ? "" : " You can close this page. Your agent collects the token.")],
     claimed: ["Token ready", "The token was collected. " + org + " pays at most " + usd(state.max_limit_usd) + "."],
     denied: ["Denied", "No token was made."],
     expired: ["Expired", "This request took too long. Ask for a new one."],
   }[state.status] || [state.status, ""];
-  show(h("h1", null, text[0]), h("p", null, text[1]));
+  show(h("h1", null, text[0]), h("p", null, text[1]), ...(state.status === "approved" && here ? waitingToken() : []));
 }
 
 function token(t) {
-  const copy = h("button", { type: "button", onclick: () => navigator.clipboard.writeText(t.token).then(() => { copy.textContent = "Copied"; }, () => { copy.textContent = "Select it and copy"; }) }, "Copy");
-  show(h("h1", null, "Your token"), banner("ok", "Copy this token now. It is not shown again."), h("code", { class: "secret", id: "token" }, t.token), copy,
+  state = null; // nothing may draw over the token
+  show(h("h1", null, "Your token"), banner("ok", "Copy this token now. It is not shown again."), h("code", { class: "secret", id: "token" }, t.token), copier(t.token),
     h("p", null, (t.organization || {}).name + " pays at most " + usd(t.max_limit_usd) + "."),
-    h("p", { class: "dim" }, "Use it with the base URL " + t.base_url + " in an Apify client, or as a Bearer token at the MCP server " + t.mcp_url + "."));
+    h("p", { class: "dim" }, "Use it with the base URL " + t.base_url + " in an Apify client, or as a Bearer token at the MCP server " + t.mcp_url + "." + (inApp ? " An agent can also pass it as the token argument of this server's Apify tools." : "")));
+}
+
+// collect gets the token for the person.
+async function collect() {
+  const id = state.request_id;
+  const t = await server.claim(id, claim || agents);
+  if (!t.token) {
+    state = t;
+    return draw();
+  }
+  if (!inApp) sessionStorage.removeItem(kept(id));
+  claim = agents = "";
+  token(t);
+}
+
+// tellAgent asks the app's host to pass a message on to the agent. Hosts may
+// refuse, or ask the person first. The browser code never goes into it.
+async function tellAgent() {
+  const id = state.request_id;
+  const news = (v) => { handoff = v; if (state && state.request_id === id && state.status === "approved") draw(); };
+  news("sending");
+  const slow = setTimeout(() => news("slow"), 10000);
+  try {
+    const r = await ask("ui/message", { role: "user", content: [{ type: "text", text: approval() + (claim ? " The claim_token is " + claim + "." : "") }] });
+    news(r.isError ? "failed" : "sent");
+  } catch { news("failed"); } finally { clearTimeout(slow); }
 }
 
 // finish hands the token over after an approval: to this page if the request
-// began here, or else to the agent, which collects it itself.
+// began here, or else to the agent, which collects it itself. It acts once.
+// After that, the person decides.
 async function finish() {
-  if (!state || state.status !== "approved") return;
-  if (!inApp) {
-    if (!claim) return;
-    const t = await server.claim(state.request_id, claim);
-    sessionStorage.removeItem(kept(state.request_id));
-    claim = "";
-    token(t);
-    return;
-  }
-  let text = "I approved the Apify token request " + state.request_id + ". Collect the token with check_token_request.";
-  if (claim) text += " The claim_token is " + claim + ".";
-  claim = "";
-  await ask("ui/message", { role: "user", content: { type: "text", text } }).catch(() => {});
+  if (!state || state.status !== "approved" || handoff) return;
+  if (canTell()) return tellAgent();
+  if (inApp || !claim) return;
+  handoff = "sending";
+  try { await collect(); } finally { handoff = ""; }
 }
 
 function draw() {
@@ -271,6 +345,7 @@ function draw() {
 }
 
 async function open(id) {
+  if (!state || state.request_id !== id) handoff = "";
   state = await server.load(id);
   if (!inApp) {
     claim = claim || sessionStorage.getItem(kept(id)) || "";
@@ -293,10 +368,13 @@ setInterval(async () => {
   if (!now || state !== was || now.status === was.status) return;
   state = now;
   draw();
-  if (inApp) await finish();
+  await finish().catch((e) => { error.textContent = e.message; });
 }, 3000);
 
-const fail = (e) => { show(h("h1", null, "Apify token")); error.textContent = e.message.replace(/^Error: /, ""); };
+const fail = (e, link) => {
+  show(h("h1", null, "Apify token"), link && h("p", null, "You can go on in your browser: ", h("span", { class: "secret" }, link)));
+  error.textContent = e.message.replace(/^Error: /, "");
+};
 
 if (inApp) {
   const theme = (c) => { if (c && (c.theme === "light" || c.theme === "dark")) document.documentElement.dataset.theme = c.theme; };
@@ -304,21 +382,25 @@ if (inApp) {
   heard["ui/notifications/tool-result"] = (r) => {
     const v = r.structuredContent || {};
     if (r.isError) fail(new Error(((r.content || [])[0] || {}).text || "The request failed."));
-    else if (v.request_id) open(v.request_id).catch(fail);
-    else fresh();
+    else if (v.request_id) {
+      claim = "";
+      agents = v.claim_token || "";
+      open(v.request_id).catch((e) => fail(e, v.approval_url));
+    } else fresh();
   };
   ask("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "apify-proxy", title: "Apify token", version: "1.0.0" }, appCapabilities: { availableDisplayModes: ["inline"] } }).then((r) => {
+    can = r.hostCapabilities || {};
     theme(r.hostContext);
     post({ method: "ui/notifications/initialized" });
     const size = () => post({ method: "ui/notifications/size-changed", params: { width: document.documentElement.clientWidth, height: Math.ceil(document.body.getBoundingClientRect().height) } });
     new ResizeObserver(size).observe(document.body);
-  }, fail);
+  }, (e) => fail(e));
 } else {
   const came = new URLSearchParams(location.search).get("hcb");
   notice = { connected: ["ok", "HCB account linked! Now select the organization that pays."], denied: ["bad", "HCB did not connect your account. Try again when you are ready."],
     expired: ["bad", "That sign-in has expired or was opened in another browser. Try again."], failed: ["bad", "HCB could not be reached. Try again in a minute."] }[came] || null;
   if (came) history.replaceState(null, "", location.pathname);
   const id = decodeURIComponent(location.pathname.slice("/approve/".length));
-  if (id) open(id).then(() => (claim ? finish() : null)).catch(fail);
+  if (id) open(id).then(finish).catch((e) => { error.textContent = e.message; if (!state) fail(e); });
   else fresh();
 }

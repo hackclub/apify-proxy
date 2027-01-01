@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -18,11 +19,16 @@ func (e *env) operator(user string) *browser {
 
 func (b *browser) connectOrg(id string) {
 	b.e.t.Helper()
+	b.signInAdmin()
+	b.json(200, "POST", "/admin/api/hcb/organizations", fmt.Sprintf(`{"hcb_org_id":%q}`, id))
+}
+
+func (b *browser) signInAdmin() {
+	b.e.t.Helper()
 	page := str(b.json(200, "POST", "/admin/api/hcb/sign-in", "")["url"])
 	if to := b.atHCB(page); to != "/admin/?hcb=connected" {
 		b.e.t.Fatal(to)
 	}
-	b.json(200, "POST", "/admin/api/hcb/organizations", fmt.Sprintf(`{"hcb_org_id":%q}`, id))
 }
 
 func TestOperatorPicksAnOrganization(t *testing.T) {
@@ -34,10 +40,10 @@ func TestOperatorPicksAnOrganization(t *testing.T) {
 	}
 	b.json(409, "GET", "/admin/api/hcb/organizations", "")
 	b.json(409, "POST", "/admin/api/hcb/organizations", `{"hcb_org_id":"org_child1"}`)
-	// Nobody can type an organization that nobody connected.
+	// Nobody can name an organization without signing in.
 	for _, org := range []string{"org_child1", "child-one", "anything"} {
-		b.json(400, "POST", "/admin/api/accounts", fmt.Sprintf(`{"name":"X","hcb_org_id":%q}`, org))
-		b.json(400, "POST", "/admin/api/tokens", fmt.Sprintf(`{"hcb_org_id":%q,"max_limit_usd":"10"}`, org))
+		b.json(409, "POST", "/admin/api/accounts", fmt.Sprintf(`{"name":"X","hcb_org_id":%q}`, org))
+		b.json(409, "POST", "/admin/api/tokens", fmt.Sprintf(`{"hcb_org_id":%q,"max_limit_usd":"10"}`, org))
 	}
 
 	page := str(b.json(200, "POST", "/admin/api/hcb/sign-in", "")["url"])
@@ -66,6 +72,7 @@ func TestOperatorPicksAnOrganization(t *testing.T) {
 		t.Errorf("%v", a)
 	}
 	// Signing out keeps the choice, and so does an edit that leaves it alone.
+	signedIn := maps.Clone(b.cookies)
 	b.json(200, "DELETE", "/admin/api/hcb/session", "")
 	if len(b.cookies) != 0 {
 		t.Errorf("%v", b.cookies)
@@ -73,6 +80,11 @@ func TestOperatorPicksAnOrganization(t *testing.T) {
 	if a = b.json(200, "PUT", "/admin/api/accounts/"+id, `{"name":"Alpha","spend_limit_usd":"30"}`); a["linked"] != true || a["hcb_org_id"] != "org_child1" {
 		t.Errorf("%v", a)
 	}
+	// Another choice takes another sign-in. The old cookie is worth nothing.
+	b.json(409, "PUT", "/admin/api/accounts/"+id, `{"name":"Alpha","hcb_org_id":"org_child2"}`)
+	b.cookies = signedIn
+	b.json(409, "PUT", "/admin/api/accounts/"+id, `{"name":"Alpha","hcb_org_id":"org_child2"}`)
+	b.signInAdmin()
 	if a = b.json(200, "PUT", "/admin/api/accounts/"+id, `{"name":"Alpha","hcb_org_id":"org_child2"}`); a["linked"] != true || a["hcb_org_id"] != "org_child2" {
 		t.Errorf("%v", a)
 	}
@@ -122,9 +134,17 @@ func TestOneOffToken(t *testing.T) {
 	if strings.Contains(fmt.Sprint(list), key) {
 		t.Error("the key is shown again")
 	}
-	// A second token shares the account and its monthly limit, which grows
-	// when a token needs it.
-	w := b.json(201, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":75}`)
+	// A second token shares the account and its monthly limit. That grows only
+	// when the operator says so.
+	if v := b.json(400, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":75}`); !strings.Contains(str(v["error"]), "$50 a month") {
+		t.Errorf("%v", v)
+	}
+	b.json(400, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":75,"monthly_limit_usd":"60"}`)
+	b.json(400, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":10,"monthly_limit_usd":"20"}`) // that would lower it
+	if got := e.count("SELECT spend_limit_micros FROM accounts WHERE token_org_id IS NOT NULL"); got != 50_000_000 {
+		t.Errorf("the monthly limit is %d", got)
+	}
+	w := b.json(201, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":75,"monthly_limit_usd":75}`)
 	if w["account_id"] != v["account_id"] || w["account_limit_raised_to_usd"] != "75" || w["name"] != "One-off token" {
 		t.Errorf("%v", w)
 	}
@@ -183,7 +203,7 @@ func TestExpiredConnectionIsShown(t *testing.T) {
 	if got := items(map[string]any{"items": v["organizations"]}); len(got) != 1 || got[0]["status"] != "invalid" {
 		t.Errorf("%v", v)
 	}
-	b.json(400, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":"10"}`)
+	b.json(409, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":"10"}`)
 	b.connectOrg("org_child1")
 	b.json(201, "POST", "/admin/api/tokens", `{"hcb_org_id":"org_child1","max_limit_usd":"10"}`)
 }

@@ -26,7 +26,8 @@ type Account struct {
 	CacheTTLSeconds  *int64    `json:"cache_ttl_seconds"`
 	CreatedAt        time.Time `json:"created_at"`
 	// TokenOrgID is set on the account that holds the one-off tokens of an
-	// HCB organization.
+	// HCB organization. Each of them also has an account of its own for its
+	// runs and data, see IssueKey.
 	TokenOrgID string `json:"token_org_id"`
 }
 
@@ -54,7 +55,12 @@ func scanAccount(row pgx.Row) (*Account, error) {
 
 // CreateAccount adds an active account.
 func (s *Store) CreateAccount(ctx context.Context, n NewAccount) (*Account, error) {
-	return scanAccount(s.Pool.QueryRow(ctx, `
+	return InsertAccount(ctx, s.Pool, n)
+}
+
+// InsertAccount is CreateAccount inside a transaction.
+func InsertAccount(ctx context.Context, db DB, n NewAccount) (*Account, error) {
+	return scanAccount(db.QueryRow(ctx, `
 		INSERT INTO accounts (name, hcb_org_id, spend_limit_micros, run_max_micros, cache_ttl_seconds)
 		VALUES ($1, nullif($2, ''), $3, $4, $5) RETURNING `+accountColumns,
 		n.Name, n.HCBOrgID, n.SpendLimitMicros, n.RunMaxMicros, n.CacheTTLSeconds))
@@ -77,14 +83,20 @@ func TokenAccount(ctx context.Context, tx pgx.Tx, orgID, orgName string, spendLi
 	return nil, ErrConflict
 }
 
+// TokenAccount returns the account for the one-off tokens of an HCB
+// organization, if it has any yet.
+func (s *Store) TokenAccount(ctx context.Context, orgID string) (*Account, error) {
+	return scanAccount(s.Pool.QueryRow(ctx, "SELECT "+accountColumns+" FROM accounts WHERE token_org_id = $1", orgID))
+}
+
 // Account returns one account.
 func (s *Store) Account(ctx context.Context, id string) (*Account, error) {
 	return scanAccount(s.Pool.QueryRow(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = $1", id))
 }
 
-// Accounts returns every account by name.
+// Accounts returns every account by name, without those of single tokens.
 func (s *Store) Accounts(ctx context.Context) ([]*Account, error) {
-	rows, err := s.Pool.Query(ctx, "SELECT "+accountColumns+" FROM accounts ORDER BY name")
+	rows, err := s.Pool.Query(ctx, "SELECT "+accountColumns+" FROM accounts WHERE pool_id IS NULL ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
@@ -92,11 +104,17 @@ func (s *Store) Accounts(ctx context.Context) ([]*Account, error) {
 }
 
 // UpdateAccount replaces the settings of an account.
-func (s *Store) UpdateAccount(ctx context.Context, id string, n NewAccount) (*Account, error) {
-	return scanAccount(s.Pool.QueryRow(ctx, `
+func UpdateAccount(ctx context.Context, db DB, id string, n NewAccount) (*Account, error) {
+	return scanAccount(db.QueryRow(ctx, `
 		UPDATE accounts SET name = $2, hcb_org_id = nullif($3, ''), spend_limit_micros = $4, run_max_micros = $5, cache_ttl_seconds = $6, updated_at = now()
 		WHERE id = $1 RETURNING `+accountColumns,
 		id, n.Name, n.HCBOrgID, n.SpendLimitMicros, n.RunMaxMicros, n.CacheTTLSeconds))
+}
+
+// LockAccount returns one account and keeps others from billing it or starting
+// runs for it until tx ends.
+func LockAccount(ctx context.Context, tx pgx.Tx, id string) (*Account, error) {
+	return scanAccount(tx.QueryRow(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = $1 AND pool_id IS NULL FOR UPDATE", id))
 }
 
 // SuspendAccount blocks new runs for an account.

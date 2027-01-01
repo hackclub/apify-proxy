@@ -40,21 +40,25 @@ On a machine without HCB, set `BILLING_ENABLED=false`. Accounts then need no org
 Billing is on by default: accounts that owe money pay by themselves. The server does not start without the HCB settings unless `BILLING_ENABLED=false`. Then usage is recorded, but no money moves.
 
 1. Create an OAuth application at HCB with the redirect URL `PUBLIC_URL/oauth/hcb/callback` and the scopes `restricted organizations:read transfers:write transactions:write ledgers:read`. Only `ledgers:read` allows reading transactions; `transactions:write` does not include it. Set `HCB_CLIENT_ID`, `HCB_CLIENT_SECRET` and `HCB_PARENT_ORG_ID`.
-2. Choose who pays. You sign in with HCB, select an organization, and it appears in the list of every form. Organizations that you can’t spend from are shown with the reason. HCB allows transfers by managers only, and the parent organization must be in transparency mode unless this person manages it too. Nobody can type an organization that nobody connected.
+2. Choose who pays. You sign in with HCB, and every form lists the organizations that you can pay from. The picker also shows the others, with the reason. HCB is asked when the list is shown and again when you submit it. HCB allows transfers by managers only, and the parent organization must be in transparency mode unless this person manages it too. Nobody can type an organization.
+   - After you sign out of HCB, connected organizations keep paying for the accounts and tokens that they have. To choose one for something new, sign in again.
    - For an organization that you are not in, press **Link HCB** on the page of an account that has it and send the link to a manager. Or let the manager make a token at `/approve/`, which connects their organization too.
-   - Or connect one service user who is in every organization, under **HCB**.
+   - Or connect one service user who is a manager of every organization, under **HCB**.
+   - An account changes to another organization only when the first one has paid for everything before: all its runs have settled, no transfer is open, and it owes less than a cent. Suspend the account and wait about a day. Lowering its debt with a credit also works. An account without an organization can get its first one at any time, which then pays what the account already owes.
 3. Under **HCB**, connect a ledger reader: a user who can see the parent organization. Without it the proxy cannot find out what happened to a transfer whose answer was lost, and asks you instead.
 
 ## Limited tokens
 
 A token is an API key with limits of its own, on top of those of its account:
 
-- **Spending limit.** The most that all its runs may cost together, ever. Each start reserves its maximum cost against it, so parallel starts can’t exceed it. A start that does not fit gets status 402. Runs that it has open are held to what is left, and so are the runs that those start. Apify stops a run at its maximum for some pricing models only. The proxy stops the others when it sees them over it, so they can end slightly above.
+- **Spending limit.** The most that all its runs may cost together, ever. Each start reserves its maximum cost against it, so parallel starts can’t exceed it. A start that does not fit gets status 402. Runs that it has open are held to what is left, and so are the runs that those start. Apify stops a run at its maximum for some pricing models only. The proxy stops the others when it sees them over it, so they can end slightly above. HCB never pays for that part: the run keeps its actual cost, and the ledger takes what is above the spending limit off the bill. The owner of the shared Apify account pays it.
 - **Limit per run**, and **expiry**. Runs that began before the expiry go on.
 
-On the start page, choose the organization and the limit, and press **Create token**. Keys of an account can have the same limits, also through `keygen -max-usd 10 -run-max-usd 2 -expires-in-hours 24`.
+On the start page, sign in with HCB, choose the organization and the limit, and press **Create token**. Keys of an account can have the same limits, also through `keygen -max-usd 10 -run-max-usd 2 -expires-in-hours 24`.
 
-The one-off tokens of an organization share one account, *Example Robotics (tokens)*, with a monthly limit for all of them (`DEFAULT_SPEND_LIMIT_USD`). They can see each other's runs, but not those of other accounts.
+The one-off tokens of an organization share one bill and one monthly limit (`DEFAULT_SPEND_LIMIT_USD`), in the account *Example Robotics (tokens)*. They do not share data: each token sees only its own runs and storages, and what the [cache](#what-clients-notice) gives it for an equal request. Keys that you add to an ordinary account are different. They all see the data of that account.
+
+Before you create or approve a token, the form shows the shared monthly limit, what is left of it after the spending and the open runs of all tokens, when it starts again, and the most that one run can cost. A token can have a higher spending limit than what is left now, because it can last longer than the month. It cannot be higher than the whole monthly limit, and a token that could not start anything is refused. Creating a token never changes the monthly limit, unless you enter a new one in the form. People who approve requests cannot change it.
 
 ## Agents and MCP
 
@@ -71,9 +75,9 @@ Leave out `headers` if the agent has no token yet.
 1. The agent calls `request_token` with `max_limit_usd`, and optionally `reason`, `name`, `per_run_limit_usd` and `expires_in_hours`. It gets a link, a `request_id` and a secret `claim_token`. Clients with MCP Apps show the request as an app.
 2. A person opens the link or the app, connects their HCB account, selects the organization that pays, changes the limits if they want, and approves or denies. A request ends after 30 minutes.
 3. The agent calls `check_token_request`. After an approval, one call returns the token. It waits for a day.
-4. The agent passes the token as the `token` argument of the other tools, sends it as a Bearer token, or uses it with an Apify client. `get_token_status` shows what is left.
+4. The agent passes the token as the `token` argument of the other tools, sends it as a Bearer token, or uses it with an Apify client. `get_token_status` shows what is left of the token, what is left of the shared monthly limit and when that starts again, and the most that the next run can cost.
 
-`open_token_request_form` opens the app for a person who wants to choose everything. The same form is at `/approve/`.
+`open_token_request_form` opens the app for a person who wants to choose everything. The same form is at `/approve/`. After the approval the app sends the agent a message, if the client supports that. The person can send it again or show the token in the app instead, until somebody has collected it.
 
 Any manager of an HCB organization can approve a token for their own organization, up to its monthly limit. To allow only tokens that an operator makes, set `TOKEN_REQUESTS_ENABLED=false`.
 
@@ -90,12 +94,14 @@ The server has the tools of [Apify's own MCP server](https://mcp.apify.com) for 
 
 Apify's server would run Actors directly at Apify and could read every run and storage of the shared account. So it never gets the shared token, and everything that costs money or reads data takes the same way as any other request here: limits, cache, ownership and billing to the token's organization. Its other tools, its `tools` and `actors` parameters, and reading resources by URL are not available. `call-actor` runs any Actor.
 
+Structured results have the same shape as those of Apify's server, and each tool publishes its schema. The schemas are copies from [Apify's repository](internal/mcp/upstream), and the tests check results against them.
+
 ## What clients notice
 
 - **Cache.** Successful starts return `X-Apify-Proxy-Cache` (`HIT`, `MISS` or `BYPASS`) and `X-Apify-Proxy-Run-Id`. Equal requests for the same Actor or task can share a run in progress. An async caller may get a running run. Once a run ends, only successful runs with useful dataset items can be reused.
 - **Cache controls.** `Cache-Control: no-cache` forces a new run, `no-store` also keeps its result private, and `max-age=60` accepts results up to a minute old. Starts with ad-hoc `webhooks` are never shared.
 - **Sharing crosses accounts.** Another account that sends the same input and options can read the same run, its default dataset and its default key-value store. Use `no-store` or set the cache age to 0 for private work. A key’s setting overrides the account’s. Shared access lasts a day or the cache age, whichever is longer. It ends before the proxy forwards an owner’s update, abort, restart, deletion or write to a default storage, even if that request later fails.
-- **Limits.** These are the limits of an account. [Tokens](#limited-tokens) can have their own. Every run gets a `maxTotalChargeUsd`: what the client asked for, within the account's limit per run and what is left of its monthly limit. A start over the limit gets status 402. Apify enforces this value only for some pricing models, so the proxy also aborts runs that it sees over their limit. Runs that an Actor starts by itself count with what they have cost so far.
+- **Limits.** These are the limits of an account. [Tokens](#limited-tokens) can have their own. Every run gets a `maxTotalChargeUsd`: what the client asked for, within the account's limit per run and what is left of its monthly limit. A start over the limit gets status 402. Apify enforces this value only for some pricing models, so the proxy also aborts runs that it sees over their limit. Runs that an Actor starts by itself count with what they have cost so far. Restarting, resurrecting or changing a run needs something left in all of these limits, or it gets status 402 and the run stays as it is.
 - **Isolation.** Other accounts' runs and storages look like they do not exist. Lists show only the caller's own. Private Actors and saved tasks of the shared account need a grant on the admin site. Actors run with limited permissions unless `ALLOW_FULL_PERMISSION_ACTORS=true`, because a full-permission run can read everything in the shared account.
 - **Shared storage IDs.** The proxy checks IDs in requests, not inside run input. An Actor whose input names a storage ID of the shared account may be able to read it, so treat storage IDs as secrets.
 - **Sync endpoints** answer 408 if the result has not started downloading by `SYNC_TIMEOUT`. A run that already started continues and is billed. A retry can find it if caching is enabled. Downloads can continue past the deadline.
@@ -105,7 +111,7 @@ Apify's server would run Actors directly at Apify and could read every run and s
 ## How billing works
 
 1. A start reserves its maximum cost against the monthly limit and the limit of its token, before anything is sent.
-2. After the run ends, its cost is read at 10 seconds, 1 hour and 24 hours. Each change adds a ledger entry. Entries are never edited.
+2. After the run ends, its cost is read at 10 seconds, 1 hour and 24 hours. Each change adds a ledger entry. Entries are never edited. What the runs of a limited token or key cost above its spending limit is an entry too, *over the limit, not billed*, which takes it off the balance.
 3. Once a day, each account that owes at least `BILLING_MIN_CENTS` pays the whole cents to the parent organization. Fractions of a cent stay on the balance.
 4. HCB has no idempotency keys. So every transfer is stored first and carries a unique token in its name. If the answer is lost, the transfer is *unknown* and is not sent again until a complete ledger of the parent shows that it did not happen. Anything odd in an answer or in the ledger leaves it *unknown*. If HCB ever described a different transfer than the one sent, a missing entry is no proof either: the transfer is held until the ledger shows the exact payment or you decide on the **Attention** page.
 5. For retryable refusals the proxy makes up to five attempts with growing pauses, then suspends the account. Some problems, such as a permission refusal or an explicit rejection by HCB, require attention immediately.

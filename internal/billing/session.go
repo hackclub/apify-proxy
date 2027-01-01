@@ -206,16 +206,11 @@ func (b *Billing) Organizations(ctx context.Context, s *Session) ([]hcb.Member, 
 	}
 	var out []hcb.Member
 	err := b.call(ctx, s.connection, func(access string) (err error) {
-		out, err = b.HCB.Memberships(ctx, access)
+		out, err = b.members(ctx, PurposeTransfer, access)
 		return err
 	})
 	if he, ok := errors.AsType[*hcb.Error](err); errors.Is(err, errReconnect) || (ok && he.Status == 401) {
 		return nil, ErrSignedOut
-	}
-	for i := range out {
-		if out[i].Is(b.ParentOrg) {
-			out[i].Problem = hcb.Receiver
-		}
 	}
 	return out, err
 }
@@ -235,9 +230,34 @@ func (b *Billing) Payer(ctx context.Context, s *Session, org string) (*hcb.Org, 
 	return nil, ErrCannotPay
 }
 
+// Working returns the connection that pays for an organization already, if HCB
+// confirms now that it may. Otherwise it returns "".
+func (b *Billing) Working(ctx context.Context, org string) string {
+	id, _, err := b.connection(ctx, PurposeTransfer, org)
+	if err != nil {
+		return ""
+	}
+	var all []hcb.Member
+	err = b.call(ctx, id, func(access string) (err error) {
+		all, err = b.members(ctx, PurposeTransfer, access)
+		return err
+	})
+	if err != nil {
+		b.Log.Warn("an HCB connection could not be checked", "connection", id, "err", err)
+		return ""
+	}
+	for _, m := range all {
+		if m.ID == org && m.Problem == "" {
+			return id
+		}
+	}
+	return ""
+}
+
 // Connect lets the session's connection pay for an organization that Payer
-// returned. Without replace, a working connection of somebody else stays.
-func (b *Billing) Connect(ctx context.Context, tx pgx.Tx, s *Session, org *hcb.Org, replace bool) error {
+// returned. But the connection in keep, which Working returned, stays if it
+// still works.
+func (b *Billing) Connect(ctx context.Context, tx pgx.Tx, s *Session, org *hcb.Org, keep string) error {
 	if s == nil || !s.SignedIn() {
 		return ErrSignedOut
 	}
@@ -250,10 +270,10 @@ func (b *Billing) Connect(ctx context.Context, tx pgx.Tx, s *Session, org *hcb.O
 	if err != nil {
 		return err
 	}
-	if !replace {
+	if keep != "" {
 		var have bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hcb_connections c JOIN hcb_connection_orgs o ON o.connection_id = c.id
-			WHERE c.status = 'active' AND c.purpose IN ('transfer', 'service') AND o.org_id = $1)`, org.ID).Scan(&have)
+			WHERE c.status = 'active' AND c.id::text = $2 AND o.org_id = $1)`, org.ID, keep).Scan(&have)
 		if err != nil || have {
 			return err
 		}
@@ -268,13 +288,6 @@ func (b *Billing) Connect(ctx context.Context, tx pgx.Tx, s *Session, org *hcb.O
 // Spend ends a session in the transaction that used it for its one decision.
 func (b *Billing) Spend(ctx context.Context, tx pgx.Tx, s *Session) error {
 	return endSession(ctx, tx, s.ID)
-}
-
-// Connected returns an organization that can pay already, because someone who
-// may do that has connected it.
-func (b *Billing) Connected(ctx context.Context, org string) (*hcb.Org, error) {
-	_, found, err := b.connection(ctx, PurposeTransfer, org)
-	return &found, err
 }
 
 // --- Codes ---

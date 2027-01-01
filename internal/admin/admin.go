@@ -243,7 +243,8 @@ func (s *server) answer(w http.ResponseWriter, r *http.Request, status int, f fu
 			status, message = http.StatusNotFound, "not found"
 		case errors.Is(err, store.ErrConflict):
 			status, message = http.StatusConflict, "already exists"
-		case errors.Is(err, billing.ErrDisabled), errors.Is(err, billing.ErrNotAllowed), errors.Is(err, billing.ErrNoOrg):
+		case errors.Is(err, billing.ErrDisabled), errors.Is(err, billing.ErrNotAllowed), errors.Is(err, billing.ErrNoOrg),
+			errors.Is(err, billing.ErrOpenRuns), errors.Is(err, billing.ErrOpenTransfers), errors.Is(err, billing.ErrUnpaid):
 			status, message = http.StatusConflict, err.Error()
 		}
 	}

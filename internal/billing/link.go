@@ -148,7 +148,7 @@ func (b *Billing) FinishLink(ctx context.Context, state, code string) ([]string,
 	if err != nil {
 		return nil, err
 	}
-	orgs, err := b.HCB.Organizations(ctx, token.Access)
+	orgs, err := b.members(ctx, p, token.Access)
 	if err != nil {
 		return nil, err
 	}
@@ -162,10 +162,13 @@ func (b *Billing) FinishLink(ctx context.Context, state, code string) ([]string,
 		want = a.HCBOrgID
 	}
 	if p != PurposeService {
-		orgs = slices.DeleteFunc(orgs, func(o hcb.Org) bool { return !o.Is(want) })
+		orgs = slices.DeleteFunc(orgs, func(o hcb.Member) bool { return !o.Is(want) })
 	}
 	if len(orgs) == 0 {
 		return nil, ErrWrongOrg
+	}
+	if p == PurposeTransfer && orgs[0].Problem != "" {
+		return nil, ErrCannotPay
 	}
 	err = b.Store.InTx(ctx, func(tx pgx.Tx) error {
 		// The new connection replaces older ones for the same use.
@@ -223,12 +226,12 @@ func (b *Billing) saveConnection(ctx context.Context, tx pgx.Tx, p Purpose, toke
 	return id, err
 }
 
-func saveOrgs(ctx context.Context, tx pgx.Tx, connection string, orgs []hcb.Org) error {
+func saveOrgs(ctx context.Context, tx pgx.Tx, connection string, orgs []hcb.Member) error {
 	if _, err := tx.Exec(ctx, "DELETE FROM hcb_connection_orgs WHERE connection_id = $1", connection); err != nil {
 		return err
 	}
 	for _, o := range orgs {
-		if _, err := tx.Exec(ctx, "INSERT INTO hcb_connection_orgs (connection_id, org_id, slug, name) VALUES ($1, $2, $3, $4)", connection, o.ID, o.Slug, o.Name); err != nil {
+		if _, err := tx.Exec(ctx, "INSERT INTO hcb_connection_orgs (connection_id, org_id, slug, name, can_pay) VALUES ($1, $2, $3, $4, $5)", connection, o.ID, o.Slug, o.Name, o.Problem == ""); err != nil {
 			return err
 		}
 	}
@@ -256,11 +259,13 @@ func (b *Billing) Disconnect(ctx context.Context, id string) error {
 	return nil
 }
 
-// connection finds the newest working connection for an organization.
+// connection finds the newest working connection for an organization, and one
+// that may move its money before others. Without such a one it still returns
+// another: HCB decides, and a refusal suspends the account.
 func (b *Billing) connection(ctx context.Context, p Purpose, org string) (id string, found hcb.Org, err error) {
 	err = b.Store.Pool.QueryRow(ctx, `SELECT c.id, o.org_id, o.slug, o.name FROM hcb_connections c JOIN hcb_connection_orgs o ON o.connection_id = c.id
 		WHERE c.status = 'active' AND c.purpose IN ($1, 'service') AND (o.org_id = $2 OR o.slug = $2)
-		ORDER BY c.purpose = 'service', c.created_at DESC LIMIT 1`, p, org).Scan(&id, &found.ID, &found.Slug, &found.Name)
+		ORDER BY NOT o.can_pay, c.purpose = 'service', c.created_at DESC LIMIT 1`, p, org).Scan(&id, &found.ID, &found.Slug, &found.Name)
 	return id, found, store.Translate(err)
 }
 
@@ -350,8 +355,28 @@ func (b *Billing) call(ctx context.Context, connection string, f func(access str
 	return f(access)
 }
 
+// members lists the organizations of a token's user, and whether that person
+// can pay from each of them.
+func (b *Billing) members(ctx context.Context, p Purpose, access string) ([]hcb.Member, error) {
+	if p == PurposeLedger { // it only reads, so the role does not matter
+		orgs, err := b.HCB.Organizations(ctx, access)
+		out := make([]hcb.Member, len(orgs))
+		for i, o := range orgs {
+			out[i] = hcb.Member{Org: o, Problem: hcb.Receiver}
+		}
+		return out, err
+	}
+	out, err := b.HCB.Memberships(ctx, access)
+	for i := range out {
+		if out[i].Is(b.ParentOrg) {
+			out[i].Problem = hcb.Receiver
+		}
+	}
+	return out, err
+}
+
 // refreshServiceOrgs learns about organizations that a service user joined or
-// left.
+// left, or where the user's role changed.
 func (b *Billing) refreshServiceOrgs(ctx context.Context) error {
 	rows, err := b.Store.Pool.Query(ctx, "SELECT id FROM hcb_connections WHERE purpose = 'service' AND status = 'active'")
 	if err != nil {
@@ -362,9 +387,9 @@ func (b *Billing) refreshServiceOrgs(ctx context.Context) error {
 		return err
 	}
 	for _, id := range ids {
-		var orgs []hcb.Org
+		var orgs []hcb.Member
 		err := b.call(ctx, id, func(access string) (err error) {
-			orgs, err = b.HCB.Organizations(ctx, access)
+			orgs, err = b.members(ctx, PurposeService, access)
 			return err
 		})
 		if err != nil {

@@ -258,12 +258,13 @@ func TestAgentGetsAToken(t *testing.T) {
 	}
 	e.settled()
 	status := e.must(token, "get_token_status", `{}`)
-	if status["status"] != "exhausted" || status["spent_usd"] != "7.5" || status["remaining_usd"] != "0" || status["organization"] != "Child One" {
+	if status["status"] != "exhausted" || status["spent_usd"] != "7.5" || status["billed_usd"] != "6" || status["unbilled_usd"] != "1.5" || status["remaining_usd"] != "0" || status["organization"] != "Child One" {
 		t.Errorf("%v", status)
 	}
 	e.refused(token, "call-actor", `{"actor":"example/scraper","input":{"n":4}}`, "402")
 
-	// The chosen organization pays, with no other sign-in.
+	// The chosen organization pays, with no other sign-in. Apify charged more
+	// than the last run was allowed, but the person agreed to 6 and no more.
 	e.eventually("the payment", func() bool {
 		var sum int64
 		for _, x := range e.hcb.Transfers() {
@@ -271,7 +272,7 @@ func TestAgentGetsAToken(t *testing.T) {
 				sum += x.Cents
 			}
 		}
-		return sum == 750
+		return sum == 600
 	})
 	for _, s := range []string{token, claim, fakeapify.Token, "hcb-access", "hcb-refresh", "state="} {
 		if strings.Contains(e.logs.String(), s) {

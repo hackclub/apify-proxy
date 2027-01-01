@@ -349,9 +349,11 @@ func startError(err error) error {
 	case errors.Is(err, runs.ErrSuspended):
 		return fail(http.StatusPaymentRequired, "account-suspended", "This account is suspended. Contact the proxy operator.")
 	case errors.Is(err, runs.ErrOverLimit):
-		return fail(http.StatusPaymentRequired, "spend-limit-reached", "This account has reached its monthly spend limit. Contact the proxy operator.")
+		return fail(http.StatusPaymentRequired, "spend-limit-reached", "This account has reached its monthly spend limit, which all its keys and tokens share. It starts again on the first day of the next month (UTC). Contact the proxy operator to raise it.")
 	case errors.Is(err, runs.ErrKeyLimit):
 		return fail(http.StatusPaymentRequired, "token-limit-reached", "This API key has no room left in its own spend limit. Open runs hold part of it until they end. Ask for a new key to spend more.")
+	case errors.Is(err, runs.ErrRunLimit):
+		return fail(http.StatusPaymentRequired, "run-limit-reached", "This run has used up its charge limit, or the limit is above what one run may cost now. Resurrect it once it has ended, which sets a new limit.")
 	case errors.Is(err, runs.ErrKeyEnded):
 		return fail(http.StatusUnauthorized, "user-or-token-not-found", "The API key is not valid.")
 	case errors.Is(err, runs.ErrOtherKey):
@@ -506,7 +508,7 @@ func (h *Handler) reopen(c *call, runID, op string) error {
 			return startError(err)
 		}
 		query.Set("maxTotalChargeUsd", money.USD(limit))
-	} else if err := h.Runs.Reopen(c.ctx, runID, c.id.KeyID); err != nil {
+	} else if err := h.Runs.Reopen(c.ctx, runID, c.id.KeyID, h.runMax(c)); err != nil {
 		return startError(err)
 	}
 	// Like a start, this must be recorded even if the client leaves.

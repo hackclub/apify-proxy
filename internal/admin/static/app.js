@@ -42,7 +42,7 @@ function table(columns, rows, empty) {
   if (!rows.length) return h("p", { class: "dim" }, empty);
   return h("div", { class: "scroll" }, h("table", null,
     h("thead", null, h("tr", null, columns.map(([name, , num]) => h("th", { class: num && "num", scope: "col" }, name)))),
-    h("tbody", null, rows.map((r) => h("tr", null, columns.map(([, f, num]) => h("td", { class: num && "num" }, f(r))))))));
+    h("tbody", null, rows.map((r) => h("tr", null, columns.map(([, f, num]) => h("td", { class: num && "num" }, [f(r)].flat())))))));
 }
 
 function form(fields, label, submit) {
@@ -53,12 +53,13 @@ function form(fields, label, submit) {
   return el;
 }
 
-const status = (a) => a.status === "active" ? h("span", { class: "good" }, "active") : h("span", { class: "bad" }, "suspended: " + a.suspended_reason.replace("_", " "));
+const status = (a) => a.status === "active" ? h("span", { class: "good" }, "active") : h("span", { class: "bad" }, "suspended: " + words(a.suspended_reason));
+const words = (v) => v.replaceAll("_", " ");
 const orNull = (v) => (v === "" ? null : v);
 const settings = (v) => ({ name: v.name, hcb_org_id: v.hcb_org_id ?? null, spend_limit_usd: v.spend_limit_usd, run_max_usd: orNull(v.run_max_usd), cache_ttl_seconds: v.cache_ttl_seconds === "" ? null : Number(v.cache_ttl_seconds) });
 const settingFields = (a, o, hcb) => [
   ["name", "Name", { required: true, value: a.name }],
-  a.holds_tokens ? ["hcb_org_id", "HCB organization", { disabled: true }, orgChoices(hcb, a.hcb_org_id)] : orgField(hcb, a.hcb_org_id),
+  a.holds_tokens ? ["hcb_org_id", "HCB organization", { disabled: true, value: a.hcb_org_id }, [[a.hcb_org_id, a.hcb_org_name || a.hcb_org_id]]] : orgField(hcb, a.hcb_org_id, null, a.hcb_org_name),
   ["spend_limit_usd", "Monthly limit, USD", { required: true, value: a.spend_limit_usd, inputmode: "decimal", size: 8 }],
   ["run_max_usd", "Limit per run, USD", { value: a.run_max_usd, placeholder: "default " + o.default_run_max_usd, inputmode: "decimal", size: 10 }],
   ["cache_ttl_seconds", "Cache age, seconds", { value: a.cache_ttl_seconds, placeholder: "default", type: "number", min: 0, max: 31536000 }],
@@ -72,13 +73,14 @@ const settingFields = (a, o, hcb) => [
 let picking = false; // whether the list of the person's organizations is open
 const place = "place", drafts = "drafts"; // kept during the trip to HCB
 
-const orgChoices = (hcb, current) => {
-  const all = hcb.organizations.map((g) => [g.id, g.name + (g.status === "active" ? "" : " (relink needed)"), g.status !== "active" && g.id !== current, g.slug]);
-  const known = all.find(([id, , , slug]) => current && (id === current || slug === current));
-  if (known) known[0] = current; // older accounts can hold the slug
-  return [["", hcb.organizations.length ? "select an organization…" : hcb.signed_in ? "add one above first" : "connect HCB first"], ...(current && !known ? [[current, current + " (not connected)"]] : []), ...all];
+// A new payer comes from hcb.choices: what the signed-in person may pay from
+// now. The payer that an account has stays in its list without a sign-in.
+const orgChoices = (hcb, current, name) => {
+  const others = hcb.choices.filter((g) => g.id !== current && g.slug !== current);
+  const first = others.length ? "select an organization…" : !hcb.signed_in ? "sign in with HCB to choose" : hcb.error ? "HCB did not answer" : "no organization that you can pay from";
+  return [["", first], ...(current ? [[current, name || current]] : []), ...others.map((g) => [g.id, g.name])];
 };
-const orgField = (hcb, current, props) => ["hcb_org_id", "HCB organization", { value: current, ...props }, orgChoices(hcb, current)];
+const orgField = (hcb, current, props, name) => ["hcb_org_id", "HCB organization", { value: current, ...props }, orgChoices(hcb, current, name)];
 
 // connectHCB sends the browser to HCB. What was typed comes back with it.
 async function connectHCB() {
@@ -95,6 +97,7 @@ function fillForms(all) {
   for (const [id, v] of Object.entries(all)) {
     const f = document.getElementById(id);
     for (const [k, x] of Object.entries(v)) if (f && f.elements[k] && !f.elements[k].disabled) f.elements[k].value = x;
+    if (f) f.dispatchEvent(new Event("input")); // what depends on the values
   }
 }
 
@@ -104,7 +107,8 @@ async function hcbPanel(hcb) {
     h("p", { class: "dim" }, "HCB sign-in is not set up. Set HCB_CLIENT_ID and HCB_CLIENT_SECRET, with the redirect URL PUBLIC_URL/oauth/hcb/callback, and restart."));
   const broken = hcb.organizations.filter((g) => g.status !== "active");
   const parts = [];
-  if (broken.length) parts.push(h("p", { class: "banner bad-banner" }, "Your HCB connection for " + broken.map((g) => g.name).join(", ") + " has expired. Payments wait until you relink. ", !hcb.signed_in && connect("Relink HCB Account")));
+  if (broken.length) parts.push(h("p", { class: "banner bad-banner" }, "Your HCB connection for " + broken.map((g) => g.name).join(", ") + " cannot pay any more. Payments wait until you relink. ", !hcb.signed_in && connect("Relink HCB Account")));
+  if (hcb.error) parts.push(h("p", { class: "banner bad-banner" }, "Your organizations could not be read from HCB: " + hcb.error + "."));
   if (hcb.signed_in && picking) {
     let list;
     try { list = (await api("GET", "/hcb/organizations")).items; } catch (e) { return h("section", null, ...parts, h("p", { class: "bad" }, e.message), connect("Connect HCB Account")); }
@@ -130,9 +134,10 @@ async function hcbPanel(hcb) {
     }
   } else if (!hcb.organizations.length && !hcb.signed_in) parts.push(h("section", { class: "hcb-connect-card" }, h("strong", null, "🔗 Connect to HCB"),
     h("p", { class: "dim" }, "Link your HCB account to pay for Apify usage directly from your organization's funds."), connect("Connect HCB Account")));
+  else if (!hcb.signed_in) parts.push(h("p", { class: "row" }, h("span", null, "Connected organizations keep paying. Sign in to choose who pays for something new."), connect("Sign in with HCB")));
   else parts.push(h("p", { class: "row" }, h("span", { class: "good" }, "✓ HCB Connected"),
-    hcb.signed_in ? h("button", { type: "button", onclick: () => { picking = true; redraw(); } }, "Add Organization") : connect("Add Organization"),
-    hcb.signed_in && button("Sign out of HCB", "Signed out. Added organizations still pay.", () => api("DELETE", "/hcb/session").then(() => null))));
+    h("button", { type: "button", onclick: () => { picking = true; redraw(); } }, "Add Organization"),
+    button("Sign out of HCB", "Signed out. Connected organizations still pay.", () => api("DELETE", "/hcb/session").then(() => null))));
   return h("div", { id: "hcb" }, ...parts);
 }
 
@@ -154,18 +159,42 @@ const limitFields = (max) => [
 ];
 const limitValues = (v) => ({ max_limit_usd: orNull(v.max_limit_usd), per_run_limit_usd: orNull(v.per_run_limit_usd), expires_in_hours: orNull(v.expires_in_hours) });
 const newKey = (k) => ["Copy this key now. It is not shown again: ", h("span", { class: "secret" }, k.key)];
-const spending = (k) => usd(k.spent_usd) + (k.max_spend_usd == null ? "" : " of " + usd(k.max_spend_usd));
+const spending = (k) => [usd(k.spent_usd) + (k.max_spend_usd == null ? "" : " of " + usd(k.max_spend_usd)), Number(k.unbilled_usd) > 0 && h("div", { class: "dim" }, usd(k.unbilled_usd) + " over the limit, not billed")].filter(Boolean);
 const keyColumns = [["Spent", spending, true], ["Held by runs", (k) => usd(k.held_usd), true], ["Left", (k) => (k.max_spend_usd == null ? "no limit" : usd(k.left_usd)), true],
-  ["Status", (k) => h("span", { class: k.status === "active" ? "good" : "bad" }, k.status)], ["Expires", (k) => (k.expires_at ? when(k.expires_at) : "never")], ["Last used", (k) => when(k.last_used_at)],
+  ["Status", (k) => h("span", { class: k.status === "active" ? "good" : "bad" }, words(k.status))], ["Expires", (k) => (k.expires_at ? when(k.expires_at) : "never")], ["Last used", (k) => when(k.last_used_at)],
   ["", (k) => (k.revoked_at ? "" : button("Revoke", "Revoked.", () => api("DELETE", "/keys/" + k.id).then(() => null), "Revoke " + k.name + "? Clients that use it stop working."))]];
 
 function tokenForm(hcb) {
   const f = form([orgField(hcb, "", { required: true }), ...limitFields({ required: true, value: "10" }), ["name", "Name", { placeholder: "One-off token", maxlength: 80 }]], "Create token", (v) => act("", async () => {
-    const k = await api("POST", "/tokens", { hcb_org_id: v.hcb_org_id, name: v.name, ...limitValues(v) });
+    const k = await api("POST", "/tokens", { hcb_org_id: v.hcb_org_id, name: v.name, monthly_limit_usd: v.monthly_limit_usd || undefined, ...limitValues(v) });
     return [...newKey(k), k.account_limit_raised_to_usd && " The monthly limit of this organization's tokens is now " + usd(k.account_limit_raised_to_usd) + "."].filter(Boolean);
   }));
   f.id = "new-token";
-  f.querySelector("label:nth-of-type(2)").after(h("div", { class: "row", role: "group", "aria-label": "Common limits" }, [5, 10, 25].map((n) => h("button", { type: "button", onclick: () => { f.elements.max_limit_usd.value = n; } }, "$" + n))));
+  // All tokens of an organization share one monthly limit. The form says what
+  // is left of it, and only a new number from the operator changes it.
+  const monthly = h("input", { name: "monthly_limit_usd", inputmode: "decimal", size: 8 });
+  const raise = h("label", { hidden: true }, "New monthly limit for all its tokens, USD", monthly);
+  const shared = h("p", { class: "shared", "aria-live": "polite" });
+  const update = () => {
+    const g = hcb.choices.find((x) => x.id === f.elements.hcb_org_id.value), b = g && g.budget;
+    const max = Number(f.elements.max_limit_usd.value) || 0, per = Number(f.elements.per_run_limit_usd.value) || Infinity;
+    const cap = b && Number(b.monthly_limit_usd), left = b && Number(b.monthly_available_usd);
+    raise.hidden = !b || (max <= cap && max <= left);
+    monthly.required = !raise.hidden && (max > cap || left <= 0);
+    if (raise.hidden) monthly.value = "";
+    if (!b) return shared.replaceChildren();
+    const day = new Date(b.monthly_resets_at).toLocaleDateString(undefined, { month: "long", day: "numeric", timeZone: "UTC" });
+    shared.replaceChildren(`All tokens of ${g.name} share a monthly limit of ${usd(b.monthly_limit_usd)}. ${usd(b.monthly_available_usd)} is available until ${day} (UTC). One run can cost at most ${usd(String(Math.min(Number(b.run_limit_usd), per, max || Infinity, left)))}. `,
+      b.suspended ? h("strong", null, "Its tokens are suspended. Resume the account first.")
+        : max > cap ? h("strong", null, "This token's limit is higher than the monthly limit. Choose a lower one, or enter a new monthly limit.")
+          : left <= 0 ? h("strong", null, "Nothing is left this month, so the token could not start anything. Enter a higher monthly limit to make it now.")
+            : left < max ? h("strong", null, `Only ${usd(b.monthly_available_usd)} of this token can be spent this month, unless you enter a higher monthly limit.`) : "");
+  };
+  f.addEventListener("input", update);
+  f.querySelector("button.main").before(raise);
+  f.append(shared);
+  f.querySelector("label:nth-of-type(2)").after(h("div", { class: "row", role: "group", "aria-label": "Common limits" }, [5, 10, 25].map((n) => h("button", { type: "button", onclick: () => { f.elements.max_limit_usd.value = n; update(); } }, "$" + n))));
+  update();
   return f;
 }
 
@@ -234,14 +263,14 @@ async function accountPage(id) {
     table([["Kind", (g) => g.kind], ["ID", (g) => g.resource_id], ["", (g) => button("Remove", "Removed.", () => api("DELETE", p + "/grants/" + g.kind + "/" + encodeURIComponent(g.resource_id)).then(() => null))]], grants, "This account can use public Actors only."),
     form([["kind", "Kind", null, [["actor", "Actor"], ["task", "Task"]]], ["resource", "ID or username~name", { required: true }]], "Allow", (v) => act("Allowed.", () => api("POST", p + "/grants", v).then(() => null))),
     h("h3", null, "Ledger"),
-    table([["When", (l) => when(l.created_at)], ["Kind", (l) => l.kind.replace("_", " ")], ["Amount", (l) => usd(l.amount_usd), true], ["Detail", (l) => l.note || l.run_id || l.transfer_id]], ledger, "No entries yet."),
+    table([["When", (l) => when(l.created_at)], ["Kind", (l) => l.kind === "excess" ? "over the limit, not billed" : words(l.kind)], ["Amount", (l) => usd(l.amount_usd), true], ["Detail", (l) => l.note || l.run_id || l.transfer_id]], ledger, "No entries yet."),
     form([["kind", "Kind", null, [["credit", "Credit"], ["charge", "Charge"]]], ["amount_usd", "USD", { required: true, inputmode: "decimal", size: 8 }], ["note", "Reason", { required: true }]], "Add entry", (v) => act("Added.", () => api("POST", p + "/ledger", v).then(() => null))),
     h("h3", null, "Latest runs"),
     runTable(runs),
   ];
 }
 
-const runTable = (runs) => table([["Run", (r) => r.id || "–"], ["Actor", (r) => r.actor_id], ["Status", (r) => r.status || r.state.replace("_", " ")], ["Started", (r) => when(r.started_at)],
+const runTable = (runs) => table([["Run", (r) => r.id || "–"], ["Key", (r) => r.key_name || "–"], ["Actor", (r) => r.actor_id], ["Status", (r) => r.status || words(r.state)], ["Started", (r) => when(r.started_at)],
   ["Limit", (r) => usd(r.reserved_usd), true], ["Cost", (r) => usd(r.cost_usd), true], ["Final", (r) => (r.settled ? "yes" : "no")]], runs, "No runs yet.");
 
 const transferColumns = [["Created", (t) => when(t.created_at)], ["Account", (t) => h("a", { href: "#account/" + t.account_id }, t.account)], ["Amount", (t) => cents(t.amount_cents), true],
@@ -279,7 +308,7 @@ async function connectionsPage() {
   return [
     h("h2", null, "HCB organizations"),
     await hcbPanel(hcb),
-    table([["Organization", (g) => g.name], ["Slug", (g) => g.slug], ["Status", (g) => h("span", { class: g.status === "active" ? "good" : "bad" }, g.status === "active" ? "✓ can pay" : "relink needed")]], hcb.organizations, "No organizations yet."),
+    table([["Organization", (g) => g.name], ["Slug", (g) => g.slug], ["Status", (g) => h("span", { class: g.status === "active" ? "good" : "bad" }, g.status === "active" ? "✓ paying" : "relink needed")]], hcb.organizations, "No organizations yet."),
     h("h2", null, "HCB connections"),
     table([["For", (c) => ({ transfer: "payments", ledger: "reading the parent's ledger", service: "all accounts and the ledger" }[c.purpose])], ["Organizations", (c) => c.organizations],
       ["Status", (c) => h("span", { class: c.status === "active" ? "good" : "bad" }, c.status)], ["Updated", (c) => when(c.updated_at)],

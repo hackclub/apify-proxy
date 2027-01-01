@@ -78,6 +78,9 @@ type Server struct {
 	AfterTransfer func(w http.ResponseWriter) bool
 	// Status is the status of new transfers, completed by default.
 	Status string
+	// Admins are users that HCB marks as its own staff. That gives no rights to
+	// apps with restricted scopes.
+	Admins map[string]bool
 	// User is who sits at the browser that opens the page for approval.
 	User string
 }
@@ -329,7 +332,7 @@ func (s *Server) membership(user, id string, expand []string) map[string]any {
 		users := []any{map[string]any{"id": "usr_other", "name": "Someone Else", "admin": false, "role": Manager}}
 		if r := s.role(user, id); r != "" {
 			// Only the token's own user has a birthday, here an empty one.
-			users = append(users, map[string]any{"id": "usr_" + user, "name": user, "admin": false, "role": r, "birthday": nil})
+			users = append(users, map[string]any{"id": "usr_" + user, "name": user, "admin": s.Admins[user], "role": r, "birthday": nil})
 		}
 		m["users"] = users
 	}
@@ -362,6 +365,21 @@ func (s *Server) oauth(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, map[string]any{"access_token": a, "refresh_token": f, "expires_in": 7200, "token_type": "Bearer", "scope": strings.Join(t.scopes, " ")})
 }
 
+// manages reports whether a user manages an organization or one above it.
+func (s *Server) manages(user, org string) bool {
+	for range len(s.orgs) {
+		if slices.Contains(s.members[user], org) && s.role(user, org) == Manager {
+			return true
+		}
+		i := slices.IndexFunc(s.orgs, func(o Org) bool { return o.ID == org })
+		if i < 0 || s.orgs[i].Parent == "" {
+			return false
+		}
+		org = s.orgs[i].Parent
+	}
+	return false
+}
+
 func (s *Server) transfer(w http.ResponseWriter, r *http.Request, user, from string) {
 	var in struct {
 		To    string `json:"to_organization_id"`
@@ -377,7 +395,7 @@ func (s *Server) transfer(w http.ResponseWriter, r *http.Request, user, from str
 		Fail(w, 404, "resource_not_found")
 		return
 	}
-	if !slices.Contains(s.members[user], src["id"].(string)) || s.role(user, src["id"].(string)) != Manager {
+	if !s.manages(user, src["id"].(string)) {
 		Fail(w, 403, "not_authorized")
 		return
 	}

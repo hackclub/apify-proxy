@@ -318,7 +318,7 @@ func TestMCPIsolation(t *testing.T) {
 		t.Errorf("%v", v)
 	}
 	got := e.must(alphaKey, "get-dataset-items", fmt.Sprintf(`{"runId":%q}`, id))
-	if !strings.Contains(fmt.Sprint(got["items"]), "alpha-data-example") || got["count"] != 1.0 {
+	if !strings.Contains(fmt.Sprint(got["items"]), "alpha-data-example") || got["itemCount"] != 1.0 {
 		t.Errorf("%v", got)
 	}
 	if v := e.must(alphaKey, "get-key-value-store-record", fmt.Sprintf(`{"runId":%q,"recordKey":"OUTPUT"}`, id)); dig(v, "value", "out") != "alpha-data-example" {
@@ -413,14 +413,17 @@ func TestLargeAndStrangeResults(t *testing.T) {
 	})
 	v := e.rpc(key, "tools/call", fmt.Sprintf(`{"name":"get-key-value-store-record","arguments":{"runId":%q,"recordKey":"shot"}}`, id))
 	c := items(map[string]any{"items": dig(v, "result", "content")})
-	if len(c) != 1 || c[0]["type"] != "image" || c[0]["data"] != "AQID" {
+	if len(c) != 3 || c[1]["type"] != "image" || c[1]["data"] != "AQID" || dig(v, "result", "structuredContent", "value") != "<binary image/png, 3 bytes>" {
 		t.Errorf("%v", v)
 	}
 	intercept("/records/", func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/zip")
 		_, _ = w.Write([]byte{0xff, 0xfe, 3})
 	})
-	e.refused(key, "get-key-value-store-record", fmt.Sprintf(`{"runId":%q,"recordKey":"x"}`, id), "cannot show")
+	v = e.rpc(key, "tools/call", fmt.Sprintf(`{"name":"get-key-value-store-record","arguments":{"runId":%q,"recordKey":"x"}}`, id))
+	if c := items(map[string]any{"items": dig(v, "result", "content")}); len(c) != 3 || c[1]["type"] != "resource" || dig(c[1], "resource", "blob") != "//4D" || strings.Contains(fmt.Sprint(c[1]), e.apify.URL) {
+		t.Errorf("%v", v)
+	}
 	if !slices.ContainsFunc(e.apify.Requests(), func(r fakeapify.Request) bool { return strings.HasSuffix(r.Path, "/records/shot") }) {
 		t.Error("the record was not read")
 	}

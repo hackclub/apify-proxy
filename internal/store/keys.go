@@ -26,8 +26,12 @@ type APIKey struct {
 
 // Identity is the authenticated caller of a request.
 type Identity struct {
-	KeyID       string
-	AccountID   string
+	KeyID string
+	// AccountID owns the caller's runs and data.
+	AccountID string
+	// PayerID is the account that has the budget and the bill. It is the same
+	// one, except for a one-off token.
+	PayerID     string
 	AccountName string
 	Suspended   bool
 	// CacheTTLSeconds is the key's override, or else the account's.
@@ -66,15 +70,20 @@ func (s *Store) CreateAPIKey(ctx context.Context, accountID, name string, ttl *i
 	return IssueKey(ctx, s.Pool, NewKey{AccountID: accountID, Name: name, CacheTTLSeconds: ttl})
 }
 
-// IssueKey creates a key and returns its plaintext, which is not stored.
+// IssueKey creates a key and returns its plaintext, which is not stored. Keys of
+// an account see each other's runs and data. But a one-off token is for one
+// agent, so each gets an account of its own, whose costs count for the token
+// account it was made in.
 func IssueKey(ctx context.Context, db DB, n NewKey) (*APIKey, string, error) {
 	plain, err := secret.NewAPIKey()
 	if err != nil {
 		return nil, "", err
 	}
 	k, err := scanKey(db.QueryRow(ctx, `
+		WITH own AS (INSERT INTO accounts (name, pool_id, spend_limit_micros)
+			SELECT 'token ' || gen_random_uuid(), id, 0 FROM accounts WHERE id = $1 AND token_org_id IS NOT NULL RETURNING id)
 		INSERT INTO api_keys (account_id, name, key_hash, key_hint, cache_ttl_seconds, max_spend_micros, run_max_micros, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+keyColumns,
+		VALUES (coalesce((SELECT id FROM own), $1), $2, $3, $4, $5, $6, $7, $8) RETURNING `+keyColumns,
 		n.AccountID, n.Name, secret.HashAPIKey(plain), secret.Hint(plain), n.CacheTTLSeconds, n.MaxSpendMicros, n.RunMaxMicros, n.ExpiresAt))
 	if err != nil {
 		return nil, "", err
@@ -101,11 +110,11 @@ func (s *Store) Authenticate(ctx context.Context, plain string) (*Identity, erro
 	var id Identity
 	var stale bool
 	err := s.Pool.QueryRow(ctx, `
-		SELECT k.id, a.id, a.name, a.status = 'suspended', coalesce(k.cache_ttl_seconds, a.cache_ttl_seconds), a.run_max_micros, k.run_max_micros,
+		SELECT k.id, k.account_id, a.id, a.name, a.status = 'suspended', coalesce(k.cache_ttl_seconds, a.cache_ttl_seconds), a.run_max_micros, k.run_max_micros,
 		       k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute'
-		FROM api_keys k JOIN accounts a ON a.id = k.account_id
+		FROM api_keys k JOIN accounts o ON o.id = k.account_id JOIN accounts a ON a.id = coalesce(o.pool_id, o.id)
 		WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())`, secret.HashAPIKey(plain)).
-		Scan(&id.KeyID, &id.AccountID, &id.AccountName, &id.Suspended, &id.CacheTTLSeconds, &id.RunMaxMicros, &id.KeyRunMaxMicros, &stale)
+		Scan(&id.KeyID, &id.AccountID, &id.PayerID, &id.AccountName, &id.Suspended, &id.CacheTTLSeconds, &id.RunMaxMicros, &id.KeyRunMaxMicros, &stale)
 	if err != nil {
 		return nil, Translate(err)
 	}

@@ -2,11 +2,14 @@ package admin
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/billing"
+	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/money"
 	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/store"
@@ -14,18 +17,23 @@ import (
 	"github.com/hackclub/apify-proxy/internal/tokens"
 )
 
+// family is an SQL condition: what belongs to the account a or to one of its
+// one-off tokens.
+const family = `account_id IN (SELECT id FROM accounts WHERE id = a.id OR pool_id = a.id)`
+
 const accountSQL = `SELECT a.id::text, a.name, coalesce(a.hcb_org_id, '') AS hcb_org_id, a.status, a.suspended_reason, a.spend_limit_micros, a.run_max_micros,
 	a.cache_ttl_seconds, a.created_at, a.token_org_id IS NOT NULL AS holds_tokens,
+	coalesce((SELECT o.name FROM hcb_connection_orgs o WHERE o.org_id = a.hcb_org_id OR o.slug = a.hcb_org_id LIMIT 1), '') AS hcb_org_name,
 	(SELECT coalesce(sum(amount_micros), 0)::bigint FROM ledger_entries WHERE account_id = a.id) AS balance_micros,
 	(SELECT coalesce(sum(` + runs.Spend + `), 0)::bigint
-		FROM runs WHERE account_id = a.id AND counted_at >= date_trunc('month', now(), 'UTC')) AS month_spend_micros,
-	(SELECT count(*) FROM runs WHERE account_id = a.id AND state <> 'start_failed') AS runs,
-	(SELECT count(*) FROM cache_events WHERE account_id = a.id) AS cache_hits,
-	(SELECT coalesce(sum(r.cost_micros), 0)::bigint FROM cache_events e JOIN runs r ON r.id = e.run_id
-		WHERE e.account_id = a.id AND r.apify_status = 'SUCCEEDED') AS saved_micros,
+		FROM runs WHERE ` + family + ` AND counted_at >= date_trunc('month', now(), 'UTC')) AS month_spend_micros,
+	(SELECT count(*) FROM runs WHERE ` + family + ` AND state <> 'start_failed') AS runs,
+	(SELECT count(*) FROM cache_events WHERE ` + family + `) AS cache_hits,
+	(SELECT coalesce(sum(r.cost_micros), 0)::bigint FROM (SELECT run_id FROM cache_events WHERE ` + family + `) e JOIN runs r ON r.id = e.run_id
+		WHERE r.apify_status = 'SUCCEEDED') AS saved_micros,
 	EXISTS (SELECT 1 FROM hcb_connections c JOIN hcb_connection_orgs o ON o.connection_id = c.id
-		WHERE c.status = 'active' AND c.purpose IN ('transfer', 'service') AND (o.org_id = a.hcb_org_id OR o.slug = a.hcb_org_id)) AS linked
-	FROM accounts a`
+		WHERE c.status = 'active' AND c.purpose IN ('transfer', 'service') AND o.can_pay AND (o.org_id = a.hcb_org_id OR o.slug = a.hcb_org_id)) AS linked
+	FROM accounts a WHERE a.pool_id IS NULL`
 
 func (s *server) accounts(r *http.Request) (any, error) {
 	return s.list(r, accountSQL+" ORDER BY a.name")
@@ -34,7 +42,7 @@ func (s *server) accounts(r *http.Request) (any, error) {
 func (s *server) account(r *http.Request) (any, error) { return s.accountByID(r, r.PathValue("id")) }
 
 func (s *server) accountByID(r *http.Request, id string) (any, error) {
-	v, err := s.list(r, accountSQL+" WHERE a.id::text = $1", id)
+	v, err := s.list(r, accountSQL+" AND a.id::text = $1", id)
 	if err != nil {
 		return nil, err
 	}
@@ -73,8 +81,8 @@ func (s *server) overview(r *http.Request) (any, error) {
 
 type accountInput struct {
 	Name string `json:"name"`
-	// HCBOrgID is a connected organization. Without it an account keeps the
-	// one it has.
+	// HCBOrgID is one of the operator's own HCB organizations. Without it an
+	// account keeps the one it has.
 	HCBOrgID   *string `json:"hcb_org_id"`
 	SpendLimit *string `json:"spend_limit_usd"`
 	RunMax     *string `json:"run_max_usd"`
@@ -106,24 +114,29 @@ func (in *accountInput) settings(spendLimit int64) (store.NewAccount, error) {
 	return n, nil
 }
 
-// payer checks the organization that an account is to draw on. A new choice must
-// be connected, which proves that someone who may spend its money agreed.
-func (s *server) payer(r *http.Request, want *string, have string) (string, error) {
-	if want == nil {
-		return have, nil
+// payer is an organization that the signed-in operator may pay from.
+type payer struct {
+	by      *billing.Session
+	org     *hcb.Org
+	working string
+}
+
+// payer checks the organization that an account is to draw on. A new choice
+// takes an operator who is signed in with HCB and may spend its money right
+// now. It returns nil when the account keeps the one that it has, or none.
+func (s *server) payer(r *http.Request, want *string, have string) (*payer, error) {
+	if want == nil || strings.TrimSpace(*want) == "" || strings.TrimSpace(*want) == have {
+		return nil, nil
 	}
-	id := strings.TrimSpace(*want)
-	if id == "" || id == have {
-		return id, nil
+	by, err := s.session(r)
+	if err != nil {
+		return nil, err
 	}
-	org, err := s.Billing.Connected(r.Context(), id)
-	if errors.Is(err, store.ErrNotFound) {
-		return "", bad("connect this HCB organization first, and then select it")
+	org, err := s.Billing.Payer(r.Context(), by, strings.TrimSpace(*want))
+	if err != nil {
+		return nil, err
 	}
-	if err != nil || org == nil {
-		return "", err
-	}
-	return org.ID, nil
+	return &payer{by, org, s.Billing.Working(r.Context(), org.ID)}, nil
 }
 
 func validTTL(n int64) bool { return n >= 0 && n <= 31536000 }
@@ -137,11 +150,22 @@ func (s *server) createAccount(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n.HCBOrgID, err = s.payer(r, in.HCBOrgID, ""); err != nil {
+	p, err := s.payer(r, in.HCBOrgID, "")
+	if err != nil {
 		return nil, err
 	}
-	a, err := s.Store.CreateAccount(r.Context(), n)
-	if err != nil {
+	var a *store.Account
+	err = s.Store.InTx(r.Context(), func(tx pgx.Tx) error {
+		if p != nil {
+			n.HCBOrgID = p.org.ID
+			if err := s.Billing.Connect(r.Context(), tx, p.by, p.org, p.working); err != nil {
+				return err
+			}
+		}
+		a, err = store.InsertAccount(r.Context(), tx, n)
+		return err
+	})
+	if err != nil || a == nil {
 		return nil, err
 	}
 	return s.accountByID(r, a.ID)
@@ -160,13 +184,47 @@ func (s *server) updateAccount(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n.HCBOrgID, err = s.payer(r, in.HCBOrgID, old.HCBOrgID); err != nil {
+	p, err := s.payer(r, in.HCBOrgID, old.HCBOrgID)
+	if err != nil {
 		return nil, err
 	}
-	if old.TokenOrgID != "" && n.HCBOrgID != old.HCBOrgID {
-		return nil, bad("this account holds the one-off tokens of its organization, so the organization cannot change")
-	}
-	if _, err := s.Store.UpdateAccount(r.Context(), old.ID, n); err != nil {
+	err = s.Store.InTx(r.Context(), func(tx pgx.Tx) error {
+		// The lock keeps starts and bills of the account out until the end.
+		a, err := store.LockAccount(r.Context(), tx, old.ID)
+		if err != nil {
+			return err
+		}
+		n.HCBOrgID = a.HCBOrgID
+		if in.SpendLimit == nil {
+			n.SpendLimitMicros = a.SpendLimitMicros
+		}
+		switch {
+		case p != nil:
+			n.HCBOrgID = p.org.ID
+			if err := s.Billing.Connect(r.Context(), tx, p.by, p.org, p.working); err != nil {
+				return err
+			}
+		case in.HCBOrgID != nil && strings.TrimSpace(*in.HCBOrgID) != a.HCBOrgID:
+			if strings.TrimSpace(*in.HCBOrgID) != "" {
+				return &problem{http.StatusConflict, "somebody else changed the organization at the same time; look at the account again"}
+			}
+			n.HCBOrgID = ""
+		}
+		if n.HCBOrgID != a.HCBOrgID {
+			if a.TokenOrgID != "" {
+				return bad("this account holds the one-off tokens of its organization, so the organization cannot change")
+			}
+			// Old accounts can have the slug of the same organization.
+			if a.HCBOrgID != "" && (p == nil || !p.org.Is(a.HCBOrgID)) {
+				if err := s.Billing.Leave(r.Context(), tx, a.ID); err != nil {
+					return err
+				}
+			}
+		}
+		_, err = store.UpdateAccount(r.Context(), tx, a.ID, n)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	return s.accountByID(r, old.ID)
@@ -176,7 +234,7 @@ func (s *server) keys(r *http.Request) (any, error) {
 	if _, err := s.Store.Account(r.Context(), r.PathValue("id")); err != nil {
 		return nil, err
 	}
-	return s.list(r, keySQL+" WHERE k.account_id::text = $1 ORDER BY k.created_at DESC", r.PathValue("id"))
+	return s.list(r, keySQL+" WHERE a.id::text = $1 ORDER BY k.created_at DESC", r.PathValue("id"))
 }
 
 // createKey is the only answer that ever contains a key.
@@ -251,7 +309,8 @@ func (s *server) addEntry(r *http.Request) (any, error) {
 
 const runColumns = `SELECT coalesce(r.apify_run_id, '') AS id, r.actor_id, r.state, r.apify_status AS status, r.reserved_micros, r.cost_micros, r.started_at, r.created_at,
 	r.check_at IS NULL AND r.state = 'finished' AS settled, r.problem, r.last_error, coalesce(r.parent_run_id, '') AS parent_run_id,
-	a.id::text AS account_id, a.name AS account FROM runs r JOIN accounts a ON a.id = r.account_id `
+	a.id::text AS account_id, a.name AS account, coalesce(k.name, '') AS key_name
+	FROM runs r JOIN accounts o ON o.id = r.account_id JOIN accounts a ON a.id = coalesce(o.pool_id, o.id) LEFT JOIN api_keys k ON k.id = r.api_key_id `
 
 func (s *server) accountRuns(r *http.Request) (any, error) {
 	return s.list(r, runColumns+"WHERE a.id::text = $1 ORDER BY r.created_at DESC LIMIT 200", r.PathValue("id"))

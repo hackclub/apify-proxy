@@ -155,7 +155,7 @@ func (b *Billing) charge(ctx context.Context, account string, manual bool) (stri
 	if _, err := b.accessToken(ctx, connection, ""); err != nil {
 		return "", err
 	}
-	t, err := b.claim(ctx, account, org.ID, manual)
+	t, err := b.claim(ctx, a, org.ID, manual)
 	if err != nil || t == nil {
 		return "", err
 	}
@@ -180,18 +180,23 @@ func (b *Billing) charge(ctx context.Context, account string, manual bool) (stri
 var errStopped = errors.New("the service stopped before the transfer was sent")
 
 // claim commits a pending transfer before anything is sent. It returns nil when
-// nothing is due.
-func (b *Billing) claim(ctx context.Context, account, from string, manual bool) (*transfer, error) {
+// nothing is due, or when the account has another organization by now.
+func (b *Billing) claim(ctx context.Context, a *store.Account, from string, manual bool) (*transfer, error) {
 	token, err := secret.Random(15)
 	if err != nil {
 		return nil, err
 	}
+	account := a.ID
 	t := &transfer{account: account, payment: payment{from: from, to: b.ParentOrg, token: token}, attempts: 1}
 	due := false
 	err = b.Store.InTx(ctx, func(tx pgx.Tx) error {
 		// The lock makes concurrent sweeps see each other's transfers.
-		if _, err := tx.Exec(ctx, "SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE", account); err != nil {
+		var payer string
+		if err := tx.QueryRow(ctx, "SELECT coalesce(hcb_org_id, '') FROM accounts WHERE id = $1 FOR UPDATE", account).Scan(&payer); err != nil {
 			return err
+		}
+		if payer != a.HCBOrgID {
+			return nil
 		}
 		balance, err := Balance(ctx, tx, account)
 		if err != nil {

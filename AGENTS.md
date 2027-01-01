@@ -28,10 +28,15 @@
 - **Changing a run ends its sharing.** Call `runs.Service.Invalidate` or `InvalidateStorage` before forwarding a change. Reopening and resurrecting a run already do this in their transactions.
 - **Ownership comes from the database.** When it cannot answer, deny. New upstream operations are denied until `policy` lists them.
 - **Money is `int64` micro-USD.** No floats. A missing cost is unknown, not zero.
-- **A key's limit is checked like the account's**, in the same transaction and under the same lock. Starts, restarts, child runs and the meter all go through `runs.keyLeft`.
+- **A key's limit is checked like the account's**, in the same transaction and under the same lock. Starts, restarts, child runs and the meter all go through `runs.keyLeft`. Continuing a run (`runs.Service.Reopen`, `Resurrect`) needs room in the key's, the monthly and the run's limit, and is refused before anything is sent or its sharing ends.
+- **A key's limit caps the bill.** `cost_micros` is always the actual cost. What the runs of a key cost above `max_spend_micros` goes into `excess` ledger entries. Only `setCost` writes them, in the transaction that changes the cost.
+- **Each one-off token has its own account for data** and `pool_id` points to the organization's token account, which has the limits, the suspension and the bill. Use `account_id` for ownership and `store.Identity.PayerID` for money. Sums and locks of a budget cover the whole pool.
+- **Nobody raises a shared limit by the way.** The monthly limit changes only when an operator enters a new one.
 - **Agents never approve.** Whatever an agent can learn, such as a request ID, a claim secret or the answer of any MCP tool, must not approve a request or show a person's organizations. That takes a `billing.Session`. Do not return its cookie or its code from a tool.
-- **Payers are chosen, not typed.** An account or token draws only on an organization that someone connected who may spend its money. `billing.Payer` asks HCB each time.
-- **Apify's MCP server gets no token.** Only the tools in `mcp.discoveryTools` go there. Anything that costs money or reads data goes through the `/v2` handler with the caller's key.
+- **Payers are chosen, not typed.** To choose one takes the live HCB session of a person who may spend its money now. `billing.Payer` asks HCB each time, and `billing.Connect` makes sure that a connection that can transfer remains. Background billing needs no session.
+- **An organization pays for its own time only.** Call `billing.Leave` under the account's lock before you change `hcb_org_id`. A transfer checks the organization again under the same lock.
+- **Apify's MCP server gets no token.** Only the tools in `mcp.discoveryTools` go there. Anything that costs money or reads data goes through the `/v2` handler with the caller's key. Results follow the schemas in `internal/mcp/upstream`.
+- **An app's message can fail.** MCP Apps check `hostCapabilities`, send content as an array of blocks, and keep the way to the token open until somebody has collected it.
 - **Ledger entries are append-only.** Correct with a new entry.
 - **Budget checks hold the account's row lock.** Refreshing HCB tokens holds the connection's row lock, because each refresh token works once.
 - **Never store or log plaintext** run input, API keys or OAuth tokens. Hash inputs and API keys. Encrypt OAuth tokens before storing them. Add new secrets to `config.Config.Secrets`.

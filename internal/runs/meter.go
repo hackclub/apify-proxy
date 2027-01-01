@@ -36,27 +36,70 @@ const Spend = `CASE
 	WHEN state = 'finished' AND cost_micros IS NOT NULL THEN cost_micros
 	ELSE greatest(reserved_micros, observed_micros, cost_micros) END`
 
-// MonthSpend returns what an account has spent this UTC month plus what its
-// open runs may still cost. It leaves out the run row in except.
+// family is an SQL condition over the table runs: the runs of the account $1
+// and of the one-off tokens that it pays for.
+const family = `account_id IN (SELECT id FROM accounts WHERE id = $1 OR pool_id = $1)`
+
+// payer returns the account that has the budget and the bill of another one.
+func payer(ctx context.Context, db store.DB, account string) (string, error) {
+	var id string
+	err := db.QueryRow(ctx, "SELECT coalesce(pool_id, id)::text FROM accounts WHERE id = $1", account).Scan(&id)
+	return id, store.Translate(err)
+}
+
+// MonthSpend returns what a paying account has spent this UTC month plus what
+// its open runs may still cost. It leaves out the run row in except.
 func MonthSpend(ctx context.Context, db store.DB, account, except string) (int64, error) {
 	var n int64
 	err := db.QueryRow(ctx, `SELECT coalesce(sum(`+Spend+`), 0)::bigint
-		FROM runs WHERE account_id = $1 AND counted_at >= date_trunc('month', now(), 'UTC') AND id::text <> $2`, account, except).Scan(&n)
+		FROM runs WHERE `+family+` AND counted_at >= date_trunc('month', now(), 'UTC') AND id::text <> $2`, account, except).Scan(&n)
 	return n, err
 }
 
-// lockBudget locks an active account and returns its monthly limit.
-func lockBudget(ctx context.Context, tx pgx.Tx, account string) (int64, error) {
-	var status string
-	var limit int64
-	err := tx.QueryRow(ctx, "SELECT status, spend_limit_micros FROM accounts WHERE id = $1 FOR NO KEY UPDATE", account).Scan(&status, &limit)
+// Budget is the month of a paying account. All its keys and tokens share it.
+type Budget struct {
+	LimitMicros int64
+	// LeftMicros is what new runs may cost, after what open ones hold.
+	LeftMicros int64
+	// ResetsAt is the start of the next UTC month.
+	ResetsAt time.Time
+}
+
+// MonthBudget returns the budget of a paying account.
+func MonthBudget(ctx context.Context, db store.DB, account string) (*Budget, error) {
+	b := &Budget{}
+	err := db.QueryRow(ctx, "SELECT spend_limit_micros, "+monthEnd+" FROM accounts WHERE id = $1", account).Scan(&b.LimitMicros, &b.ResetsAt)
 	if err != nil {
-		return 0, store.Translate(err)
+		return nil, store.Translate(err)
+	}
+	spent, err := MonthSpend(ctx, db, account, "")
+	b.LeftMicros = max(0, b.LimitMicros-spent)
+	return b, err
+}
+
+const monthEnd = "date_trunc('month', now(), 'UTC') + interval '1 month'"
+
+// NextMonth returns when every budget starts again.
+func NextMonth(ctx context.Context, db store.DB) (time.Time, error) {
+	var t time.Time
+	err := db.QueryRow(ctx, "SELECT "+monthEnd).Scan(&t)
+	return t, err
+}
+
+// lockBudget locks the account that pays for another one. It returns the payer
+// and its monthly limit.
+func lockBudget(ctx context.Context, tx pgx.Tx, account string) (string, int64, error) {
+	var id, status string
+	var limit int64
+	err := tx.QueryRow(ctx, `SELECT id::text, status, spend_limit_micros FROM accounts
+		WHERE id = (SELECT coalesce(pool_id, id) FROM accounts WHERE id = $1) FOR NO KEY UPDATE`, account).Scan(&id, &status, &limit)
+	if err != nil {
+		return "", 0, store.Translate(err)
 	}
 	if status != store.AccountActive {
-		return 0, ErrSuspended
+		return "", 0, ErrSuspended
 	}
-	return limit, nil
+	return id, limit, nil
 }
 
 // schedule decides when to read a run again, and records its cost when due.
@@ -103,7 +146,8 @@ func recheck(ctx context.Context, tx pgx.Tx, row string, at time.Time, worker bo
 }
 
 // setCost records a new cost and bills only the difference. The caller holds
-// the lock on the run.
+// the lock on the run. Apify can charge more than a run was allowed, but the
+// organization agreed to the limit of the key, so the rest stays unbilled.
 func setCost(ctx context.Context, tx pgx.Tx, row, account string, cost int64) error {
 	var old *int64
 	if err := tx.QueryRow(ctx, "SELECT cost_micros FROM runs WHERE id = $1", row).Scan(&old); err != nil {
@@ -113,14 +157,48 @@ func setCost(ctx context.Context, tx pgx.Tx, row, account string, cost int64) er
 	if old != nil {
 		kind, delta = "adjustment", cost-*old
 	}
-	if delta != 0 {
-		if _, err := tx.Exec(ctx, "INSERT INTO ledger_entries (account_id, kind, amount_micros, run_id) VALUES ($1, $2, $3, $4)", account, kind, delta, row); err != nil {
-			return err
-		}
+	account, err := payer(ctx, tx, account)
+	if err != nil {
+		return err
 	}
-	_, err := tx.Exec(ctx, "UPDATE runs SET cost_micros = $2, observed_micros = $2 WHERE id = $1", row, cost)
-	return err
+	bill := func(kind string, amount int64, note string) error {
+		if amount == 0 {
+			return nil
+		}
+		_, err := tx.Exec(ctx, "INSERT INTO ledger_entries (account_id, kind, amount_micros, run_id, note) VALUES ($1, $2, $3, $4, $5)", account, kind, amount, row, note)
+		return err
+	}
+	// The key's row makes its runs settle one after the other, so that each
+	// sees what the others were billed.
+	var key string
+	var limit *int64
+	err = tx.QueryRow(ctx, "SELECT id::text, max_spend_micros FROM api_keys WHERE id = (SELECT api_key_id FROM runs WHERE id = $1) FOR NO KEY UPDATE", row).Scan(&key, &limit)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err := bill(kind, delta, ""); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "UPDATE runs SET cost_micros = $2, observed_micros = $2 WHERE id = $1", row, cost); err != nil {
+		return err
+	}
+	if limit == nil {
+		return nil
+	}
+	var total, billed int64
+	err = tx.QueryRow(ctx, `SELECT (SELECT coalesce(sum(cost_micros), 0)::bigint FROM runs WHERE api_key_id = $1), `+Billed, key).Scan(&total, &billed)
+	if err != nil {
+		return err
+	}
+	return bill("excess", min(total, *limit)-billed, "above the spending limit of the key, not billed")
 }
+
+// Billed is an SQL expression: what the runs of the key $1 were billed.
+const Billed = `(SELECT coalesce(sum(l.amount_micros), 0)::bigint FROM ledger_entries l JOIN runs r ON r.id = l.run_id WHERE r.api_key_id = $1)`
+
+// Unbilled is an SQL expression: what the runs of the key $1 cost above its
+// limit.
+const Unbilled = `(SELECT coalesce(-sum(l.amount_micros), 0)::bigint FROM ledger_entries l JOIN runs r ON r.id = l.run_id WHERE r.api_key_id = $1 AND l.kind = 'excess')`
 
 // Settled reports whether the cost of a run is final.
 func (s *Service) Settled(ctx context.Context, apifyRunID string) (bool, error) {
@@ -227,8 +305,8 @@ func (s *Service) costLimit(ctx context.Context, id string) (int64, bool, error)
 	var row, account, key string
 	var limit, budget int64
 	var child bool
-	err := s.Store.Pool.QueryRow(ctx, `SELECT r.id, r.account_id, coalesce(r.api_key_id::text, ''), r.reserved_micros, r.parent_run_id IS NOT NULL, a.spend_limit_micros
-		FROM runs r JOIN accounts a ON a.id = r.account_id WHERE r.apify_run_id = $1`, id).Scan(&row, &account, &key, &limit, &child, &budget)
+	err := s.Store.Pool.QueryRow(ctx, `SELECT r.id, coalesce(r.api_key_id::text, ''), r.reserved_micros, r.parent_run_id IS NOT NULL, p.id, p.spend_limit_micros
+		FROM runs r JOIN accounts a ON a.id = r.account_id JOIN accounts p ON p.id = coalesce(a.pool_id, a.id) WHERE r.apify_run_id = $1`, id).Scan(&row, &key, &limit, &child, &account, &budget)
 	if err != nil || (limit == 0 && !child) {
 		return 0, false, err
 	}
@@ -306,7 +384,7 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, runMax,
 		if err != nil {
 			return store.Translate(err)
 		}
-		budget, err := lockBudget(ctx, tx, account)
+		account, budget, err := lockBudget(ctx, tx, account)
 		if err != nil {
 			return err
 		}

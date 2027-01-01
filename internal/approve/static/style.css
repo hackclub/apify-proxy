@@ -28,5 +28,6 @@ button, a.button { display: inline-block; cursor: pointer; } button:disabled { o
 .money-body { padding: 1rem; } .payer { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; margin-bottom: .9rem; } .payer select { max-width: min(100%, 18rem); background: var(--field); border: 1px solid var(--money-line); border-radius: 0; padding: .2rem .4rem; }
 .readout { display: inline-block; min-width: 9ch; padding: .22rem .6rem; margin-right: .6rem; text-align: right; font-family: ui-monospace, Menlo, monospace; font-weight: 700; color: var(--readout-ink); background: var(--readout); }
 .money > footer { display: flex; flex-wrap: wrap; gap: .8rem; justify-content: flex-end; align-items: center; padding: .7rem 1rem; border-top: 1px solid var(--money-line); } .money > footer .go { background: #0b5d4f; border-radius: 0; }
+.budget { margin: .8rem 0 0; } .budget > div { display: flex; gap: 1rem; justify-content: space-between; padding: .15rem 0; } .budget dd { margin: 0; text-align: right; } .problem { font-weight: 700; }
 .end { display: flex; flex-wrap: wrap; gap: .7rem; align-items: center; margin-top: 1rem; }
 #error { color: var(--bad); } #error:empty { display: none; }

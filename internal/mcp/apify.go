@@ -3,7 +3,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/hackclub/apify-proxy/internal/logx"
 	"github.com/hackclub/apify-proxy/internal/store"
@@ -59,7 +57,7 @@ func (s *Server) authenticate(c *call, argument string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	logx.SetAccount(c.ctx, id.AccountID)
+	logx.SetAccount(c.ctx, id.PayerID)
 	return key, nil
 }
 
@@ -192,9 +190,9 @@ func (s *Server) api(c *call, key, method, path string, query url.Values, header
 		} `json:"error"`
 	}
 	if json.Unmarshal(out.body.Bytes(), &e) != nil || e.Error.Message == "" {
-		return nil, toolError(fmt.Sprintf("the request failed with status %d", out.status))
+		return nil, &apiError{out.status, fmt.Sprintf("the request failed with status %d", out.status)}
 	}
-	return nil, toolError(fmt.Sprintf("%s (%d %s)", strings.TrimSuffix(e.Error.Message, "."), out.status, e.Error.Type))
+	return nil, &apiError{out.status, fmt.Sprintf("%s (%d %s)", strings.TrimSuffix(e.Error.Message, "."), out.status, e.Error.Type)}
 }
 
 // apiTool describes a tool that is one request to the API.
@@ -205,7 +203,7 @@ type apiTool struct {
 	writes                   bool
 	// request turns the arguments into a request.
 	request func(a *arguments) (method, path string, query url.Values)
-	// shape makes the result. By default that is the data object.
+	// shape makes the result, as Apify's server would.
 	shape func(a *arguments, r *response) (object, error)
 }
 
@@ -281,11 +279,8 @@ func or(n json.Number, fallback string) string {
 
 func actorPath(actor string) string { return url.PathEscape(strings.Replace(actor, "/", "~", 1)) }
 
-// storage is the path of a storage, given by its ID or by its run.
+// storage is the path of a storage.
 func (a *arguments) storage(kind, id string) string {
-	if id == "" {
-		return "/v2/actor-runs/" + url.PathEscape(a.RunID) + "/" + kind
-	}
 	return "/v2/" + kind + "s/" + url.PathEscape(strings.Replace(id, "/", "~", 1))
 }
 
@@ -301,12 +296,12 @@ func (s *Server) apifyTools() []tool {
 		}
 		return out
 	}
-	list := func(name, title, kind string) apiTool {
+	list := func(name, title, kind, noun, next string) apiTool {
 		return apiTool{name: name, title: title, description: "Lists those that this token's account made. Without unnamed, only the ones with a name.",
 			properties: join(page, object{"unnamed": typed("boolean", "Also list those without a name, such as the results of runs.")}),
 			request: func(a *arguments) (string, string, url.Values) {
 				return "GET", "/v2/" + kind, query("offset", a.Offset.String(), "limit", or(a.Limit, "10"), "desc", flag(a.Desc), "unnamed", flag(a.Unnamed))
-			}}
+			}, shape: shapeStorageList(name, noun, next)}
 	}
 	all := []apiTool{
 		{name: "call-actor", title: "Run an Actor", writes: true,
@@ -323,12 +318,12 @@ func (s *Server) apifyTools() []tool {
 				o := a.Options
 				return "POST", "/v2/actors/" + actorPath(a.Actor) + "/runs", query("waitForFinish", a.wait(), "memory", o.Memory.String(), "timeout", o.Timeout.String(),
 					"build", o.Build, "maxItems", o.MaxItems.String(), "maxTotalChargeUsd", o.MaxCharge.String())
-			}, shape: describeRun},
+			}, shape: shapeRun},
 		{name: "get-actor-run", title: "Get a run", description: "Shows the state of a run and where its results are.", required: []string{"runId"},
 			properties: join(runID, object{"waitSecs": wait}),
 			request: func(a *arguments) (string, string, url.Values) {
 				return "GET", "/v2/actor-runs/" + url.PathEscape(a.RunID), query("waitForFinish", a.wait())
-			}, shape: describeRun},
+			}, shape: shapeRun},
 		{name: "get-actor-run-list", title: "List runs", description: "Lists the runs of this token's account.",
 			properties: join(page, object{"actorId": text("Only runs of this Actor."), "status": text("Only runs with this status, such as SUCCEEDED.")}),
 			request: func(a *arguments) (string, string, url.Values) {
@@ -337,31 +332,23 @@ func (s *Server) apifyTools() []tool {
 					path = "/v2/actors/" + actorPath(a.ActorID) + "/runs"
 				}
 				return "GET", path, query("offset", a.Offset.String(), "limit", or(a.Limit, "10"), "desc", flag(a.Desc), "status", a.Status)
-			}},
+			}, shape: shapeRunList},
 		{name: "get-actor-run-log", title: "Get the log of a run", description: "Returns the last lines of a run's log.", required: []string{"runId"},
 			properties: join(runID, object{"lines": typed("integer", "How many lines.", object{"minimum": 1, "maximum": 1000, "default": 10})}),
 			request: func(a *arguments) (string, string, url.Values) {
 				return "GET", "/v2/actor-runs/" + url.PathEscape(a.RunID) + "/log", nil
 			},
-			shape: func(a *arguments, r *response) (object, error) {
-				n := 10
-				if a.Lines != nil {
-					n = min(max(*a.Lines, 1), 1000)
-				}
-				lines := strings.Split(strings.TrimRight(strings.ToValidUTF8(r.body.String(), ""), "\n"), "\n")
-				log := strings.Join(lines[max(0, len(lines)-n):], "\n")
-				return result(object{"log": log}, log), nil
-			}},
+			shape: shapeLog},
 		{name: "abort-actor-run", title: "Stop a run", description: "Stops a run that this token's account started.", required: []string{"runId"}, writes: true,
 			properties: join(runID, object{"gracefully": typed("boolean", "Give the Actor 30 seconds to finish.")}),
 			request: func(a *arguments) (string, string, url.Values) {
 				return "POST", "/v2/actor-runs/" + url.PathEscape(a.RunID) + "/abort", query("gracefully", flag(a.Gracefully))
-			}, shape: describeRun},
+			}, shape: shapeRun},
 		{name: "get-dataset", title: "Get a dataset", description: "Shows the size and dates of a dataset.", required: []string{"datasetId"},
 			properties: object{"datasetId": text("The ID of the dataset.")},
 			request: func(a *arguments) (string, string, url.Values) {
 				return "GET", a.storage("dataset", a.Dataset), nil
-			}},
+			}, shape: shapeDataset},
 		{name: "get-dataset-items", title: "Read results", description: "Reads the items of a dataset. Give either datasetId or runId.",
 			properties: object{"datasetId": text("The ID of the dataset."), "runId": text("Reads the default dataset of this run."),
 				"offset": typed("integer", "How many items to skip.", object{"minimum": 0}), "limit": typed("integer", "How many items to return.", object{"minimum": 1, "default": 20}),
@@ -371,40 +358,31 @@ func (s *Server) apifyTools() []tool {
 				return "GET", a.storage("dataset", a.Dataset) + "/items", query("format", "json", "offset", a.Offset.String(), "limit", or(a.Limit, "20"), "fields", a.Fields, "omit", a.Omit,
 					"flatten", a.Flatten, "clean", flag(a.Clean), "desc", flag(a.Desc))
 			},
-			shape: func(_ *arguments, r *response) (object, error) {
-				var items []json.RawMessage
-				if err := json.Unmarshal(r.body.Bytes(), &items); err != nil {
-					return nil, errors.New("the items are not a JSON list")
-				}
-				v := object{"items": items, "count": len(items)}
-				if total, err := strconv.Atoi(r.header.Get("X-Apify-Pagination-Total")); err == nil {
-					v["total"] = total
-				}
-				return result(v, r.body.String()), nil
-			}},
-		list("get-dataset-list", "List datasets", "datasets"),
+			shape: shapeItems},
+		list("get-dataset-list", "List datasets", "datasets", "datasets", "Use get-dataset with a datasetId to inspect one."),
 		{name: "get-key-value-store", title: "Get a key-value store", description: "Shows the size and dates of a key-value store.", required: []string{"keyValueStoreId"},
 			properties: object{"keyValueStoreId": text("The ID of the store.")},
 			request: func(a *arguments) (string, string, url.Values) {
 				return "GET", a.storage("key-value-store", a.Store), nil
-			}},
+			}, shape: shapeStore},
 		{name: "get-key-value-store-keys", title: "List the keys of a store", description: "Lists the keys of a key-value store. Give either keyValueStoreId or runId.",
 			properties: object{"keyValueStoreId": text("The ID of the store."), "runId": text("Reads the default store of this run."),
 				"exclusiveStartKey": text("Continue after this key."), "limit": typed("integer", "How many keys to return.", object{"minimum": 1, "maximum": 100, "default": 10})},
 			request: func(a *arguments) (string, string, url.Values) {
 				return "GET", a.storage("key-value-store", a.Store) + "/keys", query("limit", or(a.Limit, "10"), "exclusiveStartKey", a.StartKey)
-			}},
+			}, shape: shapeKeys},
 		{name: "get-key-value-store-record", title: "Read a record", description: `Reads one record of a key-value store, such as "OUTPUT". Give either keyValueStoreId or runId.`, required: []string{"recordKey"},
 			properties: object{"keyValueStoreId": text("The ID of the store."), "runId": text("Reads the default store of this run."), "recordKey": text("The key of the record.")},
 			request: func(a *arguments) (string, string, url.Values) {
 				return "GET", a.storage("key-value-store", a.Store) + "/records/" + url.PathEscape(a.Key), nil
-			}, shape: describeRecord},
-		list("get-key-value-store-list", "List key-value stores", "key-value-stores"),
+			}, shape: s.shapeRecord},
+		list("get-key-value-store-list", "List key-value stores", "key-value-stores", "key-value stores", "Use get-key-value-store with a keyValueStoreId to inspect one."),
 	}
+	schemas := outputSchemas()
 	out := make([]tool, 0, len(all))
 	for _, t := range all {
 		p := join(t.properties, object{"token": tokenArgument})
-		out = append(out, tool{t.name, object{"name": t.name, "title": t.title, "description": t.description, "inputSchema": props(t.required, p),
+		out = append(out, tool{t.name, object{"name": t.name, "title": t.title, "description": t.description, "inputSchema": props(t.required, p), "outputSchema": schemas[t.name],
 			"annotations": object{"readOnlyHint": !t.writes, "destructiveHint": false, "openWorldHint": t.writes}},
 			func(c *call, raw json.RawMessage) (object, error) { return s.runTool(c, &t, raw) }})
 	}
@@ -449,20 +427,46 @@ func (s *Server) runTool(c *call, t *apiTool, raw json.RawMessage) (object, erro
 			header.Set("Cache-Control", "no-cache")
 		}
 	}
+	if either && a.RunID != "" {
+		// The results name the storage, so that the next call can use it.
+		r, err := s.api(c, key, "GET", "/v2/actor-runs/"+url.PathEscape(a.RunID), nil, nil, nil, false)
+		if err != nil {
+			return nil, err
+		}
+		run, err := data(r)
+		if err != nil {
+			return nil, err
+		}
+		id, field := &a.Dataset, "defaultDatasetId"
+		if t.properties["datasetId"] == nil {
+			id, field = &a.Store, "defaultKeyValueStoreId"
+		}
+		if *id, _ = run[field].(string); *id == "" {
+			return nil, toolError("this run has no such storage")
+		}
+	}
 	method, path, q := t.request(&a)
 	r, err := s.api(c, key, method, path, q, header, a.Input, t.name == "get-actor-run-log")
+	if e, ok := errors.AsType[*apiError](err); ok && e.status == http.StatusNotFound && t.name == "get-key-value-store-record" {
+		// Only whoever may read the store learns that the record is missing.
+		if _, err := s.api(c, key, "GET", a.storage("key-value-store", a.Store), nil, nil, nil, false); err != nil {
+			return nil, err
+		}
+		return missingRecord(&a), nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	if t.shape != nil {
-		return t.shape(&a, r)
-	}
-	v, err := data(r)
-	if err != nil {
-		return nil, err
-	}
-	return result(v, compact(v)), nil
+	return t.shape(&a, r)
 }
+
+// apiError is an error that the API answered with. The model reads it.
+type apiError struct {
+	status  int
+	message string
+}
+
+func (e *apiError) Error() string { return e.message }
 
 // data returns the data object of an answer.
 func data(r *response) (object, error) {
@@ -483,45 +487,4 @@ func compact(v any) string {
 		return ""
 	}
 	return string(b)
-}
-
-// describeRun keeps what helps an agent to go on.
-func describeRun(_ *arguments, r *response) (object, error) {
-	all, err := data(r)
-	if err != nil {
-		return nil, err
-	}
-	v := object{"runId": all["id"]}
-	for _, k := range []string{"actId", "status", "statusMessage", "startedAt", "finishedAt", "exitCode", "usageTotalUsd", "defaultDatasetId", "defaultKeyValueStoreId"} {
-		if all[k] != nil {
-			v[k] = all[k]
-		}
-	}
-	words := "Read the results with get-dataset-items and this runId."
-	switch all["status"] {
-	case "READY", "RUNNING":
-		words = "The run goes on. Call get-actor-run with this runId to wait for it."
-	case "SUCCEEDED":
-	default:
-		words = "The run did not succeed. get-actor-run-log may show why."
-	}
-	if r.header.Get("X-Apify-Proxy-Cache") == "HIT" {
-		v["fromCache"] = true
-		words += " This is the shared result of an equal call and costs nothing."
-	}
-	return result(v, compact(v)+"\n\n"+words), nil
-}
-
-func describeRecord(a *arguments, r *response) (object, error) {
-	kind, _, _ := strings.Cut(r.header.Get("Content-Type"), ";")
-	b := r.body.Bytes()
-	switch {
-	case strings.HasPrefix(kind, "image/"):
-		return object{"content": []object{{"type": "image", "mimeType": kind, "data": base64.StdEncoding.EncodeToString(b)}}}, nil
-	case kind == "application/json" && json.Valid(b):
-		return result(object{"key": a.Key, "contentType": kind, "value": json.RawMessage(b)}, string(b)), nil
-	case utf8.Valid(b):
-		return result(object{"key": a.Key, "contentType": kind, "value": string(b)}, string(b)), nil
-	}
-	return nil, toolError(fmt.Sprintf("the record holds %d bytes of %s, which a tool cannot show; read it over HTTP with the token", len(b), clip(kind)))
 }
