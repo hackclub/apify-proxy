@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"slices"
 
 	"apify-proxy/internal/apify"
 )
@@ -37,6 +38,12 @@ func cleanHeader(h http.Header) http.Header {
 
 // forward sends the request to an already authorized upstream path.
 func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, escapedPath, rawQuery string) {
+	f.forwardAs(w, r, escapedPath, rawQuery, nil, nil)
+}
+
+// forwardAs also translates upstream statuses, and drops the body of the
+// upstream statuses in empty.
+func (f *forwarder) forwardAs(w http.ResponseWriter, r *http.Request, escapedPath, rawQuery string, statuses map[int]int, empty []int) {
 	target, err := f.client.URL(escapedPath, rawQuery)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid-path", "The request path is malformed.")
@@ -55,6 +62,16 @@ func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, escapedPath,
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Set-Cookie")
+			if slices.Contains(empty, resp.StatusCode) {
+				_ = resp.Body.Close()
+				resp.Body, resp.ContentLength = http.NoBody, 0
+				resp.Header.Del("Content-Type")
+				resp.Header.Del("Content-Encoding")
+				resp.Header.Set("Content-Length", "0")
+			}
+			if to, ok := statuses[resp.StatusCode]; ok {
+				resp.StatusCode = to
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

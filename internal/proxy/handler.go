@@ -20,6 +20,7 @@ import (
 	"apify-proxy/internal/auth"
 	"apify-proxy/internal/logx"
 	"apify-proxy/internal/policy"
+	"apify-proxy/internal/runs"
 	"apify-proxy/internal/store"
 	"apify-proxy/internal/tenant"
 )
@@ -29,7 +30,12 @@ type Options struct {
 	Store        *store.Store
 	Client       *apify.Client
 	Log          *slog.Logger
+	Runs         *runs.Service
 	MaxBodyBytes int64
+	// SyncTimeout is how long the run-sync endpoints wait.
+	SyncTimeout time.Duration
+	// AllowFullPermissionActors lets runs read the whole shared account.
+	AllowFullPermissionActors bool
 }
 
 // Handler serves /v2.
@@ -88,7 +94,7 @@ func (h *Handler) answerError(w http.ResponseWriter, ctx context.Context, err er
 		return
 	}
 	if ue, ok := errors.AsType[*apify.Error](err); ok {
-		writeBuffered(w, &buffered{status: ue.Status, header: ue.Header, body: ue.Body})
+		writeBuffered(w, &ue.Response)
 		return
 	}
 	if ue, ok := errors.AsType[*url.Error](err); ok {
@@ -320,15 +326,21 @@ func (h *Handler) run(c *call) error {
 		if err != nil {
 			return err
 		}
+		h.observe(c.ctx, b)
 		return h.writeRun(c, b, access)
 	case policy.RunAbort:
-		return h.forward(c, path+"/abort")
+		b, err := h.fetch(c, http.MethodPost, path+"/abort", c.query, nil)
+		if err != nil {
+			return err
+		}
+		h.observe(c.ctx, b)
+		return h.writeRun(c, b, access)
 	case policy.RunMetamorph:
-		return h.forward(c, path+"/metamorph")
+		return h.reopen(c, id, "metamorph")
 	case policy.RunReboot:
-		return h.forward(c, path+"/reboot")
+		return h.reopen(c, id, "reboot")
 	case policy.RunResurrect:
-		return h.forward(c, path+"/resurrect")
+		return h.reopen(c, id, "resurrect")
 	default:
 		return h.forward(c, path)
 	}
@@ -336,8 +348,8 @@ func (h *Handler) run(c *call) error {
 
 // writeRun sends a run object. A reader who does not own the run sees neither
 // the owner's client details nor costs, since a cached result is free.
-func (h *Handler) writeRun(c *call, b *buffered, access tenant.Access) error {
-	if access == tenant.Owner || b.status/100 != 2 {
+func (h *Handler) writeRun(c *call, b *apify.Response, access tenant.Access) error {
+	if access == tenant.Owner || b.Status/100 != 2 {
 		writeBuffered(c.w, b)
 		return nil
 	}
@@ -445,7 +457,7 @@ func (h *Handler) storage(c *call) error {
 	if err != nil {
 		return err
 	}
-	if b.status/100 == 2 {
+	if b.Status/100 == 2 {
 		switch c.r.Method {
 		case http.MethodDelete:
 			if err := h.tenants.RemoveStorage(c.ctx, c.m.Storage, id); err != nil {
@@ -453,7 +465,7 @@ func (h *Handler) storage(c *call) error {
 			}
 		case http.MethodPut:
 			var s storageInfo
-			if err := apify.DecodeData(b.body, &s); err == nil {
+			if err := apify.DecodeData(b.Body, &s); err == nil {
 				if err := h.tenants.RenameStorage(c.ctx, c.m.Storage, id, s.Name); err != nil {
 					return err
 				}
@@ -490,12 +502,12 @@ func (h *Handler) createStorage(c *call) error {
 	if err != nil {
 		return err
 	}
-	if b.status/100 != 2 {
+	if b.Status/100 != 2 {
 		writeBuffered(c.w, b)
 		return nil
 	}
 	var s storageInfo
-	if err := apify.DecodeData(b.body, &s); err != nil {
+	if err := apify.DecodeData(b.Body, &s); err != nil {
 		return err
 	}
 	taken := fail(http.StatusConflict, "storage-name-not-available", "This storage name is not available. Choose another name.")
@@ -506,7 +518,7 @@ func (h *Handler) createStorage(c *call) error {
 	// Creating a storage with an existing name returns that storage. One that
 	// is older than this request and has no recorded owner belongs to the
 	// shared account or to someone else.
-	if access != tenant.Owner && !s.isNew(b.header) {
+	if access != tenant.Owner && !s.isNew(b.Header) {
 		return taken
 	}
 	snapshot := map[string]any{"id": s.ID, "name": s.Name, "createdAt": s.CreatedAt}
@@ -564,15 +576,6 @@ func (h *Handler) userMe(c *call) error {
 
 // --- Plumbing ---
 
-type buffered struct {
-	status int
-	header http.Header
-	body   []byte
-}
-
-// maxObject bounds the JSON objects that the proxy reads on the way through.
-const maxObject = 16 << 20
-
 // body reads the whole request body.
 func (c *call) body() ([]byte, error) {
 	b, err := io.ReadAll(c.r.Body)
@@ -586,26 +589,13 @@ func (c *call) body() ([]byte, error) {
 }
 
 // fetch makes an upstream request for the caller and reads the whole answer.
-func (h *Handler) fetch(c *call, method, path, query string, body []byte) (*buffered, error) {
+func (h *Handler) fetch(c *call, method, path, query string, body []byte) (*apify.Response, error) {
 	header := upstreamHeader(c.r.Header)
 	values, err := url.ParseQuery(query)
 	if err != nil {
 		return nil, fail(http.StatusBadRequest, "invalid-query", "The query string is malformed.")
 	}
-	return h.exchange(c.ctx, method, path, values, header, body)
-}
-
-func (h *Handler) exchange(ctx context.Context, method, path string, query url.Values, header http.Header, body []byte) (*buffered, error) {
-	resp, err := h.Client.Do(ctx, method, path, query, header, body)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	out, err := apify.ReadAll(resp.Body, maxObject)
-	if err != nil {
-		return nil, &url.Error{Op: method, URL: path, Err: err}
-	}
-	return &buffered{status: resp.StatusCode, header: resp.Header, body: out}, nil
+	return h.Client.Exchange(c.ctx, method, path, values, header, body)
 }
 
 // upstreamHeader prepares client headers for a request the proxy builds.
@@ -619,24 +609,24 @@ func upstreamHeader(in http.Header) http.Header {
 	return h
 }
 
-func writeBuffered(w http.ResponseWriter, b *buffered) {
+func writeBuffered(w http.ResponseWriter, b *apify.Response) {
 	h := w.Header()
-	maps.Copy(h, b.header.Clone())
+	maps.Copy(h, b.Header.Clone())
 	for _, k := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Trailer", "Upgrade", "Set-Cookie", "Content-Length", "Date"} {
 		h.Del(k)
 	}
-	w.WriteHeader(b.status)
-	_, _ = w.Write(b.body)
+	w.WriteHeader(b.Status)
+	_, _ = w.Write(b.Body)
 }
 
 // writeEdited changes the data object before sending it. If the object cannot
 // be read, nothing is sent, since it may hold what the edit should remove.
-func (h *Handler) writeEdited(c *call, b *buffered, edit func(map[string]any)) error {
-	if b.status/100 != 2 {
+func (h *Handler) writeEdited(c *call, b *apify.Response, edit func(map[string]any)) error {
+	if b.Status/100 != 2 {
 		writeBuffered(c.w, b)
 		return nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(b.body))
+	dec := json.NewDecoder(bytes.NewReader(b.Body))
 	dec.UseNumber()
 	var v map[string]any
 	if err := dec.Decode(&v); err != nil {
@@ -651,8 +641,8 @@ func (h *Handler) writeEdited(c *call, b *buffered, edit func(map[string]any)) e
 	if err != nil {
 		return err
 	}
-	b.header.Del("Etag")
-	writeBuffered(c.w, &buffered{status: b.status, header: b.header, body: out})
+	b.Header.Del("Etag")
+	writeBuffered(c.w, &apify.Response{Status: b.Status, Header: b.Header, Body: out})
 	return nil
 }
 

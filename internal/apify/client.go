@@ -85,11 +85,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 }
 
 // Error is an upstream response with a failure status.
-type Error struct {
-	Status int
-	Header http.Header
-	Body   []byte
-}
+type Error struct{ Response }
 
 func (e *Error) Error() string { return fmt.Sprintf("apify returned status %d", e.Status) }
 
@@ -101,19 +97,14 @@ func IsStatus(err error, status int) bool {
 
 // JSON sends a request and decodes the "data" object of a 2xx response.
 func (c *Client) JSON(ctx context.Context, method, path string, query url.Values, out any) error {
-	resp, err := c.Do(ctx, method, path, query, nil, nil)
+	resp, err := c.Exchange(ctx, method, path, query, nil, nil)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	body, err := ReadAll(resp.Body, maxJSON)
-	if err != nil {
-		return err
+	if resp.Status/100 != 2 {
+		return &Error{Response: *resp}
 	}
-	if resp.StatusCode/100 != 2 {
-		return &Error{Status: resp.StatusCode, Header: resp.Header, Body: body}
-	}
-	return DecodeData(body, out)
+	return DecodeData(resp.Body, out)
 }
 
 // DecodeData decodes {"data": ...} and rejects a response without it.
@@ -146,4 +137,25 @@ func ReadAll(r io.Reader, limit int64) ([]byte, error) {
 		return nil, ErrTooLarge
 	}
 	return b, nil
+}
+
+// Response is a whole upstream response.
+type Response struct {
+	Status int
+	Header http.Header
+	Body   []byte
+}
+
+// Exchange sends a request and reads the whole response, whatever its status.
+func (c *Client) Exchange(ctx context.Context, method, path string, query url.Values, header http.Header, body []byte) (*Response, error) {
+	resp, err := c.Do(ctx, method, path, query, header, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	out, err := ReadAll(resp.Body, maxJSON)
+	if err != nil {
+		return nil, &url.Error{Op: method, URL: path, Err: err}
+	}
+	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: out}, nil
 }
