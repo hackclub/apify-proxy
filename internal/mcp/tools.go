@@ -25,16 +25,21 @@ const (
 	appMIME   = "text/html;profile=mcp-app"
 )
 
+// appMeta tells hosts how to show the app. Some read it in the list and some in
+// the document, so both have it.
+func appMeta() object {
+	// The app loads nothing and connects to nothing. It talks to the host only.
+	return object{"ui": object{"csp": object{"connectDomains": []string{}, "resourceDomains": []string{}}, "prefersBorder": true,
+		"permissions": object{"clipboardWrite": object{}}}}
+}
+
 func appResource() object {
 	return object{"uri": appURI, "name": "token-request", "title": "Approve an Apify token", "mimeType": appMIME,
-		"description": "Lets a person choose the HCB organization and the limit of a token."}
+		"description": "Lets a person choose the HCB organization and the limit of a token.", "_meta": appMeta()}
 }
 
 func appContents() object {
-	// The app loads nothing and connects to nothing. It talks to the host only.
-	ui := object{"csp": object{"connectDomains": []string{}, "resourceDomains": []string{}}, "prefersBorder": true,
-		"permissions": object{"clipboardWrite": object{}}}
-	return object{"uri": appURI, "mimeType": appMIME, "text": approve.App(), "_meta": object{"ui": ui}}
+	return object{"uri": appURI, "mimeType": appMIME, "text": approve.App(), "_meta": appMeta()}
 }
 
 // tool is a tool with its description.
