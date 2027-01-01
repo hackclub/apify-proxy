@@ -117,7 +117,7 @@ func (h *Handler) createNamed(c *call, name string, q url.Values, body []byte) e
 		return err
 	}
 	if claim == nil {
-		return h.createAgain(c, q, body)
+		return h.createAgain(c, body)
 	}
 	lost := false
 	defer func() {
@@ -145,7 +145,7 @@ func (h *Handler) createNamed(c *call, name string, q url.Values, body []byte) e
 			return errTaken
 		}
 		// The caller's own, renamed without the proxy's knowledge.
-		return h.createAgain(c, q, body)
+		return h.createAgain(c, body)
 	}
 
 	// From here on the storage can exist, so its owner must be recorded even if
@@ -224,8 +224,8 @@ func (h *Handler) claimName(c *call, name string) (*tenant.Claim, error) {
 }
 
 // createAgain repeats the creation of a storage that the caller owns.
-func (h *Handler) createAgain(c *call, q url.Values, body []byte) error {
-	b, err := h.Client.Exchange(c.ctx, http.MethodPost, "/v2/"+c.m.Storage+"s", q, upstreamHeader(c.r.Header), body)
+func (h *Handler) createAgain(c *call, body []byte) error {
+	b, err := h.fetch(c, http.MethodPost, "/v2/"+c.m.Storage+"s", c.query, body)
 	if err != nil {
 		return err
 	}

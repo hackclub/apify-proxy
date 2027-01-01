@@ -22,12 +22,9 @@ func (e *env) posts() (n int) {
 	return n
 }
 
-func (e *env) claims() (n int) {
+func (e *env) claims() int {
 	e.t.Helper()
-	if err := e.store.Pool.QueryRow(e.ctx, "SELECT count(*) FROM storage_claims").Scan(&n); err != nil {
-		e.t.Fatal(err)
-	}
-	return n
+	return e.count("SELECT count(*) FROM storage_claims")
 }
 
 func (e *env) exec(sql string, args ...any) {
