@@ -371,7 +371,7 @@ func TestResurrectedRunSettlesAgain(t *testing.T) {
 	id := e.start(a)
 	e.age(48 * time.Hour)
 	e.check()
-	limit, err := e.Resurrect(e.ctx, id, 5_000_000, 0)
+	limit, err := e.Resurrect(e.ctx, id, "", 5_000_000, 0)
 	if err != nil || limit != 5_010_000 {
 		t.Fatalf("limit %d, %v", limit, err)
 	}
@@ -388,7 +388,7 @@ func TestResurrectedRunSettlesAgain(t *testing.T) {
 		t.Errorf("ledger %d, want the whole cost once", got)
 	}
 	e.exec("UPDATE accounts SET spend_limit_micros = 400000")
-	if _, err := e.Resurrect(e.ctx, id, 5_000_000, 0); !errors.Is(err, ErrOverLimit) {
+	if _, err := e.Resurrect(e.ctx, id, "", 5_000_000, 0); !errors.Is(err, ErrOverLimit) {
 		t.Errorf("resurrected over the limit: %v", err)
 	}
 }

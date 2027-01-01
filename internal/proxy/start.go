@@ -127,10 +127,14 @@ const (
 
 // runMax is the most that one run of the caller may cost.
 func (h *Handler) runMax(c *call) int64 {
+	limit := h.Runs.RunMaxMicros
 	if c.id.RunMaxMicros != nil {
-		return *c.id.RunMaxMicros
+		limit = *c.id.RunMaxMicros
 	}
-	return h.Runs.RunMaxMicros
+	if c.id.KeyRunMaxMicros != nil {
+		limit = min(limit, *c.id.KeyRunMaxMicros)
+	}
+	return limit
 }
 
 // requestedLimit reads maxTotalChargeUsd. It returns zero when it is absent.
@@ -346,6 +350,12 @@ func startError(err error) error {
 		return fail(http.StatusPaymentRequired, "account-suspended", "This account is suspended. Contact the proxy operator.")
 	case errors.Is(err, runs.ErrOverLimit):
 		return fail(http.StatusPaymentRequired, "spend-limit-reached", "This account has reached its monthly spend limit. Contact the proxy operator.")
+	case errors.Is(err, runs.ErrKeyLimit):
+		return fail(http.StatusPaymentRequired, "token-limit-reached", "This API key has no room left in its own spend limit. Open runs hold part of it until they end. Ask for a new key to spend more.")
+	case errors.Is(err, runs.ErrKeyEnded):
+		return fail(http.StatusUnauthorized, "user-or-token-not-found", "The API key is not valid.")
+	case errors.Is(err, runs.ErrOtherKey):
+		return fail(http.StatusForbidden, "insufficient-permissions", "An API key with its own spend limit can only continue runs that it started.")
 	case errors.Is(err, runs.ErrUnconfirmed):
 		return fail(http.StatusBadGateway, "run-start-unconfirmed", "Apify did not confirm the start. The run may exist, so check before you start it again.")
 	}
@@ -491,12 +501,12 @@ func (h *Handler) reopen(c *call, runID, op string) error {
 		if err != nil {
 			return err
 		}
-		limit, err := h.Runs.Resurrect(c.ctx, runID, h.runMax(c), requested)
+		limit, err := h.Runs.Resurrect(c.ctx, runID, c.id.KeyID, h.runMax(c), requested)
 		if err != nil {
 			return startError(err)
 		}
 		query.Set("maxTotalChargeUsd", money.USD(limit))
-	} else if err := h.Runs.Reopen(c.ctx, runID); err != nil {
+	} else if err := h.Runs.Reopen(c.ctx, runID, c.id.KeyID); err != nil {
 		return startError(err)
 	}
 	// Like a start, this must be recorded even if the client leaves.

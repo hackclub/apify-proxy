@@ -40,6 +40,12 @@ var (
 	ErrSuspended = errors.New("account is suspended")
 	// ErrOverLimit refuses a start that the monthly limit has no room for.
 	ErrOverLimit = errors.New("monthly spend limit reached")
+	// ErrKeyLimit refuses a start that the key's own limit has no room for.
+	ErrKeyLimit = errors.New("spend limit of the key reached")
+	// ErrKeyEnded refuses a start for a key that was revoked or has expired.
+	ErrKeyEnded = errors.New("the key was revoked or has expired")
+	// ErrOtherKey keeps a limited key from spending on the account of another.
+	ErrOtherKey = errors.New("the run was started with another key")
 	// ErrUnconfirmed reports a start whose outcome is unknown.
 	ErrUnconfirmed = errors.New("the run may have started, but Apify did not confirm it")
 	// ErrInFlight reports that an equal run is already in flight.
@@ -103,6 +109,17 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 		}
 		if p.MaxMicros = min(spec.MaxMicros, budget-spent); p.MaxMicros <= 0 {
 			return ErrOverLimit
+		}
+		// Every start with this key holds the same lock on the account, so
+		// concurrent ones cannot both use what is left of the key's limit.
+		left, limited, err := keyLeft(ctx, tx, spec.KeyID, "", true)
+		if err != nil {
+			return err
+		}
+		if limited {
+			if p.MaxMicros = min(p.MaxMicros, left); p.MaxMicros <= 0 {
+				return ErrKeyLimit
+			}
 		}
 		err = tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token, reserved_micros)
 			VALUES ($1, $2, $3, $4, 'starting', $5, $6) RETURNING id`,
@@ -367,23 +384,41 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker
 }
 
 // Reopen marks a run as running before an operation that keeps it going, so
-// that a crash in between cannot hide the extra cost.
-func (s *Service) Reopen(ctx context.Context, apifyRunID string) error {
+// that a crash in between cannot hide the extra cost. The key is the caller's.
+func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
-		var status string
-		err := tx.QueryRow(ctx, `SELECT a.status FROM runs r JOIN accounts a ON a.id = r.account_id
-			WHERE r.apify_run_id = $1 FOR UPDATE OF r`, apifyRunID).Scan(&status)
+		var row, account, owner string
+		err := tx.QueryRow(ctx, "SELECT id, account_id, coalesce(api_key_id::text, '') FROM runs WHERE apify_run_id = $1", apifyRunID).
+			Scan(&row, &account, &owner)
 		if err != nil {
 			return store.Translate(err)
 		}
-		if status != store.AccountActive {
-			return ErrSuspended
+		if _, err := lockBudget(ctx, tx, account); err != nil {
+			return err
+		}
+		if err := ownKey(ctx, tx, key, owner); err != nil {
+			return err
+		}
+		var state string
+		var hold int64
+		err = tx.QueryRow(ctx, "SELECT state, greatest(reserved_micros, observed_micros, cost_micros) FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&state, &hold)
+		if err != nil {
+			return err
+		}
+		// The limit of the run counts again, but the key may have spent the
+		// rest of its own since the run ended.
+		left, limited, err := keyLeft(ctx, tx, owner, row, false)
+		if err != nil {
+			return err
+		}
+		if limited && state == StateFinished && hold > left {
+			return ErrKeyLimit
 		}
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reopened_at = now(),
-			check_at = now() + make_interval(secs => $2) WHERE apify_run_id = $1`, apifyRunID, s.PollEvery.Seconds())
+			check_at = now() + make_interval(secs => $2) WHERE id = $1`, row, s.PollEvery.Seconds())
 		return err
 	})
 }

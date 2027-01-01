@@ -16,6 +16,9 @@ type APIKey struct {
 	Name            string     `json:"name"`
 	Hint            string     `json:"hint"`
 	CacheTTLSeconds *int64     `json:"cache_ttl_seconds"`
+	MaxSpendMicros  *int64     `json:"max_spend_micros"`
+	RunMaxMicros    *int64     `json:"run_max_micros"`
+	ExpiresAt       *time.Time `json:"expires_at"`
 	CreatedAt       time.Time  `json:"created_at"`
 	LastUsedAt      *time.Time `json:"last_used_at"`
 	RevokedAt       *time.Time `json:"revoked_at"`
@@ -31,29 +34,48 @@ type Identity struct {
 	CacheTTLSeconds *int64
 	// RunMaxMicros is the account's own charge limit per run.
 	RunMaxMicros *int64
+	// KeyRunMaxMicros is the key's charge limit per run.
+	KeyRunMaxMicros *int64
 }
 
-const keyColumns = `id, account_id, name, key_hint, cache_ttl_seconds, created_at, last_used_at, revoked_at`
+const keyColumns = `id, account_id, name, key_hint, cache_ttl_seconds, max_spend_micros, run_max_micros, expires_at, created_at, last_used_at, revoked_at`
 
 func scanKey(row pgx.Row) (*APIKey, error) {
 	var k APIKey
-	err := row.Scan(&k.ID, &k.AccountID, &k.Name, &k.Hint, &k.CacheTTLSeconds, &k.CreatedAt, &k.LastUsedAt, &k.RevokedAt)
+	err := row.Scan(&k.ID, &k.AccountID, &k.Name, &k.Hint, &k.CacheTTLSeconds, &k.MaxSpendMicros, &k.RunMaxMicros, &k.ExpiresAt, &k.CreatedAt, &k.LastUsedAt, &k.RevokedAt)
 	if err != nil {
 		return nil, Translate(err)
 	}
 	return &k, nil
 }
 
-// CreateAPIKey issues a key and returns its plaintext, which is not stored.
+// NewKey holds the settings of a key to create.
+type NewKey struct {
+	AccountID, Name string
+	CacheTTLSeconds *int64
+	// MaxSpendMicros limits what all runs of the key may cost together.
+	MaxSpendMicros *int64
+	// RunMaxMicros limits what one run of the key may cost.
+	RunMaxMicros *int64
+	ExpiresAt    *time.Time
+}
+
+// CreateAPIKey issues a key without own limits and returns its plaintext,
+// which is not stored.
 func (s *Store) CreateAPIKey(ctx context.Context, accountID, name string, ttl *int64) (*APIKey, string, error) {
+	return IssueKey(ctx, s.Pool, NewKey{AccountID: accountID, Name: name, CacheTTLSeconds: ttl})
+}
+
+// IssueKey creates a key and returns its plaintext, which is not stored.
+func IssueKey(ctx context.Context, db DB, n NewKey) (*APIKey, string, error) {
 	plain, err := secret.NewAPIKey()
 	if err != nil {
 		return nil, "", err
 	}
-	k, err := scanKey(s.Pool.QueryRow(ctx, `
-		INSERT INTO api_keys (account_id, name, key_hash, key_hint, cache_ttl_seconds)
-		VALUES ($1, $2, $3, $4, $5) RETURNING `+keyColumns,
-		accountID, name, secret.HashAPIKey(plain), secret.Hint(plain), ttl))
+	k, err := scanKey(db.QueryRow(ctx, `
+		INSERT INTO api_keys (account_id, name, key_hash, key_hint, cache_ttl_seconds, max_spend_micros, run_max_micros, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+keyColumns,
+		n.AccountID, n.Name, secret.HashAPIKey(plain), secret.Hint(plain), n.CacheTTLSeconds, n.MaxSpendMicros, n.RunMaxMicros, n.ExpiresAt))
 	if err != nil {
 		return nil, "", err
 	}
@@ -79,11 +101,11 @@ func (s *Store) Authenticate(ctx context.Context, plain string) (*Identity, erro
 	var id Identity
 	var stale bool
 	err := s.Pool.QueryRow(ctx, `
-		SELECT k.id, a.id, a.name, a.status = 'suspended', coalesce(k.cache_ttl_seconds, a.cache_ttl_seconds), a.run_max_micros,
+		SELECT k.id, a.id, a.name, a.status = 'suspended', coalesce(k.cache_ttl_seconds, a.cache_ttl_seconds), a.run_max_micros, k.run_max_micros,
 		       k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute'
 		FROM api_keys k JOIN accounts a ON a.id = k.account_id
-		WHERE k.key_hash = $1 AND k.revoked_at IS NULL`, secret.HashAPIKey(plain)).
-		Scan(&id.KeyID, &id.AccountID, &id.AccountName, &id.Suspended, &id.CacheTTLSeconds, &id.RunMaxMicros, &stale)
+		WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())`, secret.HashAPIKey(plain)).
+		Scan(&id.KeyID, &id.AccountID, &id.AccountName, &id.Suspended, &id.CacheTTLSeconds, &id.RunMaxMicros, &id.KeyRunMaxMicros, &stale)
 	if err != nil {
 		return nil, Translate(err)
 	}

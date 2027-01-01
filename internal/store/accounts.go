@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,6 +25,9 @@ type Account struct {
 	RunMaxMicros     *int64    `json:"run_max_micros"`
 	CacheTTLSeconds  *int64    `json:"cache_ttl_seconds"`
 	CreatedAt        time.Time `json:"created_at"`
+	// TokenOrgID is set on the account that holds the one-off tokens of an
+	// HCB organization.
+	TokenOrgID string `json:"token_org_id"`
 }
 
 // NewAccount holds the fields of an account to create.
@@ -36,12 +40,12 @@ type NewAccount struct {
 }
 
 const accountColumns = `id, name, coalesce(hcb_org_id, ''), status, suspended_reason,
-	spend_limit_micros, run_max_micros, cache_ttl_seconds, created_at`
+	spend_limit_micros, run_max_micros, cache_ttl_seconds, created_at, coalesce(token_org_id, '')`
 
 func scanAccount(row pgx.Row) (*Account, error) {
 	var a Account
 	err := row.Scan(&a.ID, &a.Name, &a.HCBOrgID, &a.Status, &a.SuspendedReason,
-		&a.SpendLimitMicros, &a.RunMaxMicros, &a.CacheTTLSeconds, &a.CreatedAt)
+		&a.SpendLimitMicros, &a.RunMaxMicros, &a.CacheTTLSeconds, &a.CreatedAt, &a.TokenOrgID)
 	if err != nil {
 		return nil, Translate(err)
 	}
@@ -54,6 +58,23 @@ func (s *Store) CreateAccount(ctx context.Context, n NewAccount) (*Account, erro
 		INSERT INTO accounts (name, hcb_org_id, spend_limit_micros, run_max_micros, cache_ttl_seconds)
 		VALUES ($1, nullif($2, ''), $3, $4, $5) RETURNING `+accountColumns,
 		n.Name, n.HCBOrgID, n.SpendLimitMicros, n.RunMaxMicros, n.CacheTTLSeconds))
+}
+
+// TokenAccount returns the account for the one-off tokens of an HCB
+// organization, and creates it if needed. It stays locked until tx ends.
+func TokenAccount(ctx context.Context, tx pgx.Tx, orgID, orgName string, spendLimit int64) (*Account, error) {
+	// Names are unique. An operator may have taken the short one.
+	for _, name := range []string{orgName + " (tokens)", orgName + " (tokens, " + orgID + ")"} {
+		if _, err := tx.Exec(ctx, `INSERT INTO accounts (name, hcb_org_id, token_org_id, spend_limit_micros) VALUES ($1, $2, $2, $3)
+			ON CONFLICT DO NOTHING`, name, orgID, spendLimit); err != nil {
+			return nil, err
+		}
+		a, err := scanAccount(tx.QueryRow(ctx, "SELECT "+accountColumns+" FROM accounts WHERE token_org_id = $1 FOR NO KEY UPDATE", orgID))
+		if !errors.Is(err, ErrNotFound) {
+			return a, err
+		}
+	}
+	return nil, ErrConflict
 }
 
 // Account returns one account.

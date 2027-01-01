@@ -224,18 +224,30 @@ func (s *Service) check(ctx context.Context, id string) error {
 // costLimit returns the most that a running run may cost. It reports false for
 // a run that an operator assigned, since the account did not start it.
 func (s *Service) costLimit(ctx context.Context, id string) (int64, bool, error) {
-	var row, account string
-	var reserved, budget int64
+	var row, account, key string
+	var limit, budget int64
 	var child bool
-	err := s.Store.Pool.QueryRow(ctx, `SELECT r.id, r.account_id, r.reserved_micros, r.parent_run_id IS NOT NULL, a.spend_limit_micros
-		FROM runs r JOIN accounts a ON a.id = r.account_id WHERE r.apify_run_id = $1`, id).Scan(&row, &account, &reserved, &child, &budget)
-	if err != nil || reserved > 0 || !child {
-		return reserved, reserved > 0, err
+	err := s.Store.Pool.QueryRow(ctx, `SELECT r.id, r.account_id, coalesce(r.api_key_id::text, ''), r.reserved_micros, r.parent_run_id IS NOT NULL, a.spend_limit_micros
+		FROM runs r JOIN accounts a ON a.id = r.account_id WHERE r.apify_run_id = $1`, id).Scan(&row, &account, &key, &limit, &child, &budget)
+	if err != nil || (limit == 0 && !child) {
+		return 0, false, err
 	}
-	// A run started by another run has no reservation. It may use what is left
-	// of the month.
-	spent, err := MonthSpend(ctx, s.Store.Pool, account, row)
-	return budget - spent, true, err
+	if limit == 0 {
+		// A run started by another run has no reservation. It may use what is
+		// left of the month.
+		spent, err := MonthSpend(ctx, s.Store.Pool, account, row)
+		if err != nil {
+			return 0, false, err
+		}
+		limit = budget - spent
+	}
+	// Runs without a reservation can use up what a limited key had left for
+	// the ones that have one.
+	left, limited, err := keyLeft(ctx, s.Store.Pool, key, row, false)
+	if limited {
+		limit = min(limit, left)
+	}
+	return limit, true, err
 }
 
 // maxRefresh bounds the upstream requests for one list.
@@ -285,16 +297,20 @@ func (s *Service) vanished(ctx context.Context, id string) error {
 
 // Resurrect reserves budget for a finished run that starts again, and returns
 // its new total charge limit. The limit includes what the run has cost so far.
-func (s *Service) Resurrect(ctx context.Context, apifyRunID string, runMax, requested int64) (int64, error) {
+// The key is the caller's.
+func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, runMax, requested int64) (int64, error) {
 	var limit int64
 	err := s.Store.InTx(ctx, func(tx pgx.Tx) error {
-		var row, account string
-		err := tx.QueryRow(ctx, "SELECT id, account_id FROM runs WHERE apify_run_id = $1", apifyRunID).Scan(&row, &account)
+		var row, account, owner string
+		err := tx.QueryRow(ctx, "SELECT id, account_id, coalesce(api_key_id::text, '') FROM runs WHERE apify_run_id = $1", apifyRunID).Scan(&row, &account, &owner)
 		if err != nil {
 			return store.Translate(err)
 		}
 		budget, err := lockBudget(ctx, tx, account)
 		if err != nil {
+			return err
+		}
+		if err := ownKey(ctx, tx, key, owner); err != nil {
 			return err
 		}
 		var cost int64
@@ -305,12 +321,21 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID string, runMax, requ
 		if err != nil {
 			return err
 		}
+		left, limited, err := keyLeft(ctx, tx, owner, row, false)
+		if err != nil {
+			return err
+		}
 		limit = cost + runMax
 		if requested > 0 {
 			limit = min(limit, requested)
 		}
 		if limit = min(limit, budget-others); limit <= cost {
 			return ErrOverLimit
+		}
+		if limited {
+			if limit = min(limit, left); limit <= cost {
+				return ErrKeyLimit
+			}
 		}
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
