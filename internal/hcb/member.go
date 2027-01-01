@@ -32,10 +32,11 @@ const (
 // has no pages.
 //
 // With the scopes that the proxy has, HCB allows transfers only to managers of
-// the organization or of one above it. Its own admins get no exception. Nothing in the list says which person the token belongs
-// to, and asking needs another scope. But HCB shows a birthday only to the
-// person themself, even when it is empty, so the key marks the right entry. If
-// that ever changes the role is unknown, and nobody can pay.
+// the organization or of one above it. Its own admins get no exception. Nothing
+// in the list says which person the token belongs to, and asking needs another
+// scope. But HCB shows a birthday only to the person themself, even when it is
+// empty, so the key marks the right entry. If that ever changes the role is
+// unknown, and nobody can pay.
 func (c *Client) Memberships(ctx context.Context, access string) ([]Member, error) {
 	var rows []struct {
 		Org

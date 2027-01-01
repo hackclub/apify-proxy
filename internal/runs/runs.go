@@ -393,8 +393,9 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker
 //
 // Apify keeps the charge limit that the run had, so the proxy cannot lower it
 // here as Resurrect does. A run that ended gets its whole limit back, which has
-// to fit what the month, the key and the limit per run have room for now. A run that is
-// still going holds its limit already. It only needs something left to spend.
+// to fit what the month, the key and the limit per run have room for now. A run
+// that is still going holds its limit already. It only needs something left to
+// spend.
 func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var row, account, owner string

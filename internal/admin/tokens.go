@@ -117,7 +117,7 @@ const keySQL = `SELECT k.id::text, a.id::text AS account_id, a.name AS account, 
 		WHEN u.total_micros >= k.max_spend_micros THEN 'exhausted' WHEN a.status = 'suspended' THEN 'suspended'
 		WHEN m.spent >= a.spend_limit_micros THEN 'monthly_limit_reached' ELSE 'active' END AS status
 	FROM api_keys k JOIN accounts o ON o.id = k.account_id JOIN accounts a ON a.id = coalesce(o.pool_id, o.id)
-	CROSS JOIN LATERAL (SELECT coalesce(sum(` + runs.Spend + `), 0)::bigint AS spent FROM runs WHERE account_id IN (SELECT id FROM accounts WHERE id = a.id OR pool_id = a.id)
+	CROSS JOIN LATERAL (SELECT coalesce(sum(` + runs.Spend + `), 0)::bigint AS spent FROM runs WHERE ` + family + `
 		AND counted_at >= date_trunc('month', now(), 'UTC')) m
 	CROSS JOIN LATERAL (SELECT coalesce(-sum(l.amount_micros), 0)::bigint AS unbilled_micros FROM ledger_entries l JOIN runs r ON r.id = l.run_id WHERE r.api_key_id = k.id AND l.kind = 'excess') b
 	CROSS JOIN LATERAL (SELECT coalesce(sum(` + runs.Known + `), 0)::bigint AS spent_micros, coalesce(sum(` + runs.Spend + `), 0)::bigint AS total_micros

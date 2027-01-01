@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -52,24 +53,11 @@ func (b *browser) send(method, path, body string) reply {
 			delete(b.cookies, k.Name)
 		}
 	}
-	var sb strings.Builder
-	if _, err := fmt.Fprint(&sb, readAll(b.e.t, resp)); err != nil {
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
 		b.e.t.Fatal(err)
 	}
-	return reply{resp.StatusCode, resp.Header, sb.String()}
-}
-
-func readAll(t *testing.T, r *http.Response) string {
-	t.Helper()
-	var sb strings.Builder
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := r.Body.Read(buf)
-		sb.Write(buf[:n])
-		if err != nil {
-			return sb.String()
-		}
-	}
+	return reply{resp.StatusCode, resp.Header, string(out)}
 }
 
 func (b *browser) json(status int, method, path, body string) map[string]any {

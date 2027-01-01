@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -547,7 +548,6 @@ func TestMonthlyBudgetIsShown(t *testing.T) {
 		e.must(keys[i/2], "call-actor", fmt.Sprintf(`{"actor":"example/scraper","input":{"n":%d}}`, i))
 		e.settled()
 	}
-	e.costs("3")
 	e.apify.Change(func() {
 		e.apify.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: -1} }
 	})
@@ -566,6 +566,12 @@ func TestMonthlyBudgetIsShown(t *testing.T) {
 	v := e.must(last, "get_token_status", `{}`)
 	if v["status"] != "monthly_limit_reached" || v["remaining_usd"] != "5" || v["monthly_available_usd"] != "0" || v["next_run_limit_usd"] != "0" {
 		t.Errorf("%v", v)
+	}
+	// Clients check the answer against the published schema.
+	for _, d := range items(map[string]any{"items": dig(e.rpc("", "tools/list", "{}"), "result", "tools")}) {
+		if enum, _ := dig(d, "outputSchema", "properties", "status", "enum").([]any); d["name"] == "get_token_status" && !slices.Contains(enum, v["status"]) {
+			t.Errorf("the schema of get_token_status has no %v: %v", v["status"], enum)
+		}
 	}
 	if k := items(e.admin(200, "GET", "/tokens", ""))[0]; k["status"] != "monthly_limit_reached" {
 		t.Errorf("%v", k)

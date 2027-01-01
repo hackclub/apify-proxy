@@ -13,6 +13,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/approve"
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/store"
 	"github.com/hackclub/apify-proxy/internal/tokens"
 )
@@ -208,7 +209,7 @@ func (s *Server) tokenToolList() []tool {
 			"title":       "Get what is left of a token",
 			"description": "Shows the limit of a token, what it has spent, what open runs hold, and what is left.",
 			"inputSchema": props(nil, object{"token": tokenArgument}),
-			"outputSchema": open(object{"status": typed("string", "Whether the token works.", object{"enum": []string{"active", "exhausted", "expired", "revoked", "suspended"}}),
+			"outputSchema": open(object{"status": typed("string", "Whether the token works.", object{"enum": []string{runs.KeyActive, runs.KeyExhausted, runs.KeyExpired, runs.KeyRevoked, runs.KeySuspended, runs.KeyMonthOver}}),
 				"max_limit_usd": typed("string", "The limit, or null without one.", object{"type": []string{"string", "null"}}), "spent_usd": text("Known costs."),
 				"held_usd": text("What open runs may still cost."), "remaining_usd": typed("string", "What new runs may cost.", object{"type": []string{"string", "null"}})}),
 			"annotations": object{"readOnlyHint": true, "openWorldHint": false},
@@ -389,7 +390,7 @@ func (s *Server) tokenStatus(c *call, args json.RawMessage) (object, error) {
 	words += fmt.Sprintf(" All tokens and keys of the account share $%s a month, of which $%s is available until %s (UTC). One run may cost at most $%s, and the next one $%s.",
 		money.USD(k.Month.LimitMicros), money.USD(k.Month.LeftMicros), k.Month.ResetsAt.UTC().Format(time.DateOnly), money.USD(k.RunMaxMicros), money.USD(k.NextRunMicros()))
 	if k.ExpiresAt != nil {
-		v["expires_at"] = k.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
+		v["expires_at"] = k.ExpiresAt.UTC().Format(time.RFC3339)
 	}
 	return result(v, words), nil
 }
