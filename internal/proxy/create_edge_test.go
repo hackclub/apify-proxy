@@ -306,7 +306,7 @@ func TestClientLeavesDuringCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+a.key)
-	if resp, err := noRedirect().Do(req); err == nil {
+	if resp, err := noRedirect().Do(req); err == nil && resp != nil {
 		resp.Body.Close()
 		t.Fatal("the client did not leave")
 	}
