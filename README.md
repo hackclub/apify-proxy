@@ -44,7 +44,7 @@ Billing is on by default: accounts that owe money pay by themselves. The server 
    - After you sign out of HCB, connected organizations keep paying for the accounts and tokens that they have. To choose one for something new, sign in again.
    - For an organization that you are not in, press **Link HCB** on the page of an account that has it and send the link to a manager. Or let the manager make a token at `/approve/`, which connects their organization too.
    - Or connect one service user who is a manager of every organization, under **HCB**.
-   - An account changes to another organization only when the first one has paid for everything before: all its runs have settled, no transfer is open, and it owes less than a cent. Suspend the account and wait about a day. Lowering its debt with a credit also works. An account without an organization can get its first one at any time, which then pays what the account already owes.
+   - An account keeps its organization from its first start or transfer on, because Apify can correct the cost of a run long after it was paid, and that belongs to the organization that had the run. Before that, you can change the organization as long as the balance is zero. To move to another organization later, add another account with new keys. An account without an organization can get its first one at any time, which then pays what the account already owes.
 3. Under **HCB**, connect a ledger reader: a user who can see the parent organization. Without it the proxy cannot find out what happened to a transfer whose answer was lost, and asks you instead.
 
 ## Limited tokens

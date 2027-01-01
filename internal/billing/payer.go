@@ -6,50 +6,47 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/hcb"
 )
 
-// An account owes its whole balance to one organization: the one that it has
-// at the moment. So it may only get another one when everything from before is
-// known and paid. Otherwise the new one would pay for what the old one used.
+// The ledger of an account belongs to one organization. What a run cost can
+// still be corrected long after it was paid, in both directions: whenever
+// somebody reads the run or starts it again. A transfer can also come back. So
+// an account with runs or transfers keeps its organization for good.
 var (
-	ErrOpenRuns      = errors.New("the current HCB organization still has to pay for runs whose cost is not final. Suspend the account, wait until all its runs have settled (about a day after the last one), and then change the organization")
-	ErrOpenTransfers = errors.New("a transfer from the current HCB organization is not final yet. Wait for it or resolve it, and then change the organization")
-	ErrUnpaid        = errors.New("the balance belongs to the current HCB organization. Collect it or write it off with a credit, and then change the organization")
+	ErrBound  = errors.New("this account has runs or transfers, and later corrections of them belong to the HCB organization that it had. Add another account for the new organization")
+	ErrUnpaid = errors.New("the balance belongs to the current HCB organization. Balance it with a credit or a charge, and then change the organization")
 )
 
-// Leave checks that an account owes nothing to its current organization, and
-// writes off what is left below a cent. The caller holds the account's lock,
-// which keeps new runs and transfers out until the change is done.
+// Leave checks that an account can give up its organization. The caller holds
+// the account's lock, which keeps new runs and transfers out until the change
+// is done. A start that failed counts too, because it stays possible that Apify
+// shows its run later.
 func (b *Billing) Leave(ctx context.Context, tx pgx.Tx, account string) error {
-	var runs, transfers bool
-	// A run can start others until it ends, and those are only known once the
-	// run list of Apify was read after that.
-	err := tx.QueryRow(ctx, `SELECT
-		EXISTS (SELECT 1 FROM runs WHERE account_id IN (SELECT id FROM accounts WHERE id = $1 OR pool_id = $1) AND state <> 'start_failed' AND (
-			state <> 'finished' OR check_at IS NOT NULL OR problem <> '' OR cost_micros IS NULL OR finished_at > (SELECT covered_until FROM reconcile_cursor))),
-		EXISTS (SELECT 1 FROM hcb_transfers WHERE account_id = $1 AND (state IN ('pending', 'unknown') OR attention <> '' OR next_attempt_at IS NOT NULL
-			OR (state = 'completed' AND remote_status NOT IN ('completed', ''))))`, account).Scan(&runs, &transfers)
+	var bound bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE account_id IN (SELECT id FROM accounts WHERE id = $1 OR pool_id = $1))
+		OR EXISTS (SELECT 1 FROM hcb_transfers WHERE account_id = $1)`, account).Scan(&bound)
 	if err != nil {
 		return err
 	}
-	if runs {
-		return ErrOpenRuns
-	}
-	if transfers {
-		return ErrOpenTransfers
+	if bound {
+		return ErrBound
 	}
 	balance, err := Balance(ctx, tx, account)
-	if err != nil || balance == 0 {
-		return err
-	}
-	if balance >= money.MicrosPerCent || balance <= -money.MicrosPerCent {
+	if err == nil && balance != 0 {
 		return ErrUnpaid
 	}
-	kind := "credit"
-	if balance < 0 {
-		kind = "charge"
+	return err
+}
+
+// Join checks that an account without an organization can get this one. It then
+// pays what the account owes from before. An account that another organization
+// has paid for can only go back to that one.
+func (b *Billing) Join(ctx context.Context, tx pgx.Tx, account string, org *hcb.Org) error {
+	var other bool
+	err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM hcb_transfers WHERE account_id = $1 AND from_org_id NOT IN ($2, $3))", account, org.ID, org.Slug).Scan(&other)
+	if err == nil && other {
+		return ErrBound
 	}
-	_, err = tx.Exec(ctx, "INSERT INTO ledger_entries (account_id, kind, amount_micros, note) VALUES ($1, $2, $3, 'less than a cent was left when the organization changed')", account, kind, -balance)
 	return err
 }

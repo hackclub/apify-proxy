@@ -86,20 +86,34 @@ func NextMonth(ctx context.Context, db store.DB) (time.Time, error) {
 	return t, err
 }
 
-// lockBudget locks the account that pays for another one. It returns the payer
-// and its monthly limit.
-func lockBudget(ctx context.Context, tx pgx.Tx, account string) (string, int64, error) {
-	var id, status string
-	var limit int64
-	err := tx.QueryRow(ctx, `SELECT id::text, status, spend_limit_micros FROM accounts
-		WHERE id = (SELECT coalesce(pool_id, id) FROM accounts WHERE id = $1) FOR NO KEY UPDATE`, account).Scan(&id, &status, &limit)
+// budget is what a locked paying account allows at the moment.
+type budget struct {
+	payer string
+	month int64
+	// run is the most that one run of the caller's key may cost.
+	run int64
+}
+
+// lockBudget locks the account that pays for another one, and reads the limits
+// for the caller's key. Limits from before the lock can be out of date, because
+// whoever held it may have changed them.
+func (s *Service) lockBudget(ctx context.Context, tx pgx.Tx, account, key string) (*budget, error) {
+	b := &budget{}
+	var status string
+	err := tx.QueryRow(ctx, `SELECT id::text, status, spend_limit_micros, coalesce(run_max_micros, $2) FROM accounts
+		WHERE id = (SELECT coalesce(pool_id, id) FROM accounts WHERE id = $1) FOR NO KEY UPDATE`, account, s.RunMaxMicros).Scan(&b.payer, &status, &b.month, &b.run)
 	if err != nil {
-		return "", 0, store.Translate(err)
+		return nil, store.Translate(err)
 	}
 	if status != store.AccountActive {
-		return "", 0, ErrSuspended
+		return nil, ErrSuspended
 	}
-	return id, limit, nil
+	if key == "" {
+		return b, nil
+	}
+	// A statement of its own, so that it sees what the lock waited for.
+	err = tx.QueryRow(ctx, "SELECT least($2, run_max_micros) FROM api_keys WHERE id = $1", key, b.run).Scan(&b.run)
+	return b, store.Translate(err)
 }
 
 // schedule decides when to read a run again, and records its cost when due.
@@ -376,7 +390,7 @@ func (s *Service) vanished(ctx context.Context, id string) error {
 // Resurrect reserves budget for a finished run that starts again, and returns
 // its new total charge limit. The limit includes what the run has cost so far.
 // The key is the caller's.
-func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, runMax, requested int64) (int64, error) {
+func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, requested int64) (int64, error) {
 	var limit int64
 	err := s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var row, account, owner string
@@ -384,7 +398,7 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, runMax,
 		if err != nil {
 			return store.Translate(err)
 		}
-		account, budget, err := lockBudget(ctx, tx, account)
+		b, err := s.lockBudget(ctx, tx, account, key)
 		if err != nil {
 			return err
 		}
@@ -395,7 +409,7 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, runMax,
 		if err := tx.QueryRow(ctx, "SELECT greatest(cost_micros, observed_micros) FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost); err != nil {
 			return err
 		}
-		others, err := MonthSpend(ctx, tx, account, row)
+		others, err := MonthSpend(ctx, tx, b.payer, row)
 		if err != nil {
 			return err
 		}
@@ -403,11 +417,11 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID, key string, runMax,
 		if err != nil {
 			return err
 		}
-		limit = cost + runMax
+		limit = cost + b.run
 		if requested > 0 {
 			limit = min(limit, requested)
 		}
-		if limit = min(limit, budget-others); limit <= cost {
+		if limit = min(limit, b.month-others); limit <= cost {
 			return ErrOverLimit
 		}
 		if limited {

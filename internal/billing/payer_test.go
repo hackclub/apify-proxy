@@ -3,13 +3,12 @@ package billing
 import (
 	"context"
 	"errors"
-	"net/http"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/hackclub/apify-proxy/internal/fakehcb"
+	"github.com/hackclub/apify-proxy/internal/hcb"
 )
 
 func (e *env) leave(account string) error {
@@ -23,55 +22,51 @@ func (e *env) wantLeave(when, account string, want error) {
 	}
 }
 
-// An account changes its organization only when the old one owes nothing and
-// nothing can still change that.
+// An account changes its organization only while nothing of the old one can
+// still change: no run was ever started and nothing was ever paid.
 func TestLeavingAnOrganization(t *testing.T) {
 	e := newEnv(t)
 	a := e.ready(0)
 	e.wantLeave("nothing happened", a, nil)
-	e.exec("INSERT INTO runs (account_id, actor_id, state) VALUES ($1, 'act', 'start_failed')", a)
-	e.wantLeave("a start that failed", a, nil)
-	e.exec("INSERT INTO runs (account_id, actor_id, state, apify_run_id, finished_at) VALUES ($1, 'act', 'starting', 'run1', now())", a)
-	e.exec("UPDATE reconcile_cursor SET covered_until = now() + interval '1 minute'")
-	for set, want := range map[string]error{
-		"state = 'starting'": ErrOpenRuns, "state = 'uncertain'": ErrOpenRuns, "state = 'running'": ErrOpenRuns,
-		"state = 'finished', check_at = now() + interval '1 day', cost_micros = 0":                                   ErrOpenRuns,
-		"state = 'finished', check_at = NULL, cost_micros = NULL":                                                    ErrOpenRuns,
-		"state = 'finished', check_at = NULL, cost_micros = 0, problem = 'missing'":                                  ErrOpenRuns,
-		"state = 'finished', check_at = NULL, cost_micros = 0, problem = '', finished_at = now() + interval '1 day'": ErrOpenRuns,
-		"state = 'finished', check_at = NULL, cost_micros = 0, problem = '', finished_at = now()":                    nil,
+	for _, run := range []string{
+		"'start_failed', NULL, NULL, NULL", "'starting', NULL, NULL, NULL", "'uncertain', NULL, NULL, NULL", "'running', 'run1', 0, now()",
+		"'finished', 'run1', 2000000, NULL", "'finished', 'run1', 0, NULL", // a free run can get a price
 	} {
-		e.exec("UPDATE runs SET " + set + " WHERE apify_run_id = 'run1'")
-		e.wantLeave(set, a, want)
-		e.exec("UPDATE runs SET problem = '', check_at = NULL, cost_micros = 0, finished_at = now() WHERE apify_run_id = 'run1'")
+		e.exec("INSERT INTO runs (account_id, actor_id, state, apify_run_id, cost_micros, check_at) VALUES ($1, 'act', "+run+")", a)
+		e.exec("UPDATE reconcile_cursor SET covered_until = now() + interval '1 minute'")
+		e.wantLeave(run, a, ErrBound)
+		e.exec("DELETE FROM runs")
 	}
-	e.exec("UPDATE runs SET state = 'finished' WHERE apify_run_id = 'run1'")
-
-	e.owe(a, 5_004_000)
-	e.wantLeave("unpaid", a, ErrUnpaid)
-	e.fake.Change(func() { e.fake.Status = "pending" })
-	e.sweep()
-	e.wantLeave("under review", a, ErrOpenTransfers)
-	e.fake.Edit(func(x *fakehcb.Transfer) { x.Status = "completed" })
-	e.reconcile()
-	e.wantLeave("paid", a, nil)
-	e.wantBalance(a, 0) // the rest of a cent went
-	if got := e.text("SELECT kind || amount_micros FROM ledger_entries ORDER BY id DESC LIMIT 1"); got != "credit-4000" {
-		t.Error(got)
+	for _, micros := range []int64{5_000_000, -5_000_000, 4_000} {
+		e.owe(a, micros)
+		e.wantLeave("a balance", a, ErrUnpaid)
+		e.owe(a, -micros)
+		e.wantLeave("balanced", a, nil)
 	}
-	e.owe(a, -3_000)
-	e.wantLeave("less than a cent too much", a, nil)
-	e.wantBalance(a, 0)
-	e.owe(a, -2_000_000)
-	e.wantLeave("a credit", a, ErrUnpaid)
+	// HCB can still send back what it accepted.
 	e.owe(a, 5_000_000)
-	e.age(48 * time.Hour)
-	e.onTransfer(func(w http.ResponseWriter) { fakehcb.Fail(w, 500, "internal_error") })
 	e.sweep()
-	e.wantState(StateUnknown)
-	e.wantLeave("lost answer", a, ErrOpenTransfers)
-	e.must(e.Resolve(e.ctx, e.text("SELECT id::text FROM hcb_transfers WHERE state = 'unknown'"), false))
-	e.wantLeave("waits for another try", a, ErrOpenTransfers)
+	e.wantBalance(a, 0)
+	e.wantLeave("paid", a, ErrBound)
+}
+
+// An account whose organization was taken away can have been paid for.
+func TestJoiningAnOrganization(t *testing.T) {
+	e := newEnv(t)
+	a := e.ready(5_000_000)
+	join := func(org hcb.Org, want error) {
+		t.Helper()
+		if err := e.Store.InTx(e.ctx, func(tx pgx.Tx) error { return e.Join(e.ctx, tx, a, &org) }); !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", org.ID, err, want)
+		}
+	}
+	one, two := hcb.Org{ID: "org_child1", Slug: "child-one"}, hcb.Org{ID: "org_child2", Slug: "child-two"}
+	e.exec("INSERT INTO runs (account_id, actor_id, state, apify_run_id, cost_micros) VALUES ($1, 'act', 'finished', 'run1', 5000000)", a)
+	join(one, nil)
+	join(two, nil)
+	e.sweep()
+	join(one, nil)
+	join(two, ErrBound)
 }
 
 // One-off tokens have accounts of their own, whose runs count too.
@@ -81,7 +76,7 @@ func TestRunsOfTokensKeepThePayer(t *testing.T) {
 	e.exec("UPDATE accounts SET token_org_id = 'org_child1'")
 	e.exec("INSERT INTO accounts (name, pool_id, spend_limit_micros) VALUES ('token one', $1, 0)", a)
 	e.exec("INSERT INTO runs (account_id, actor_id, state, apify_run_id) SELECT id, 'act', 'running', 'run1' FROM accounts WHERE pool_id IS NOT NULL")
-	e.wantLeave("a token's run", a, ErrOpenRuns)
+	e.wantLeave("a token's run", a, ErrBound)
 }
 
 // The organization changes between the look at the account and the claim.

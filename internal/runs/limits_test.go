@@ -101,7 +101,7 @@ func TestChildAndRestartedRunsStayWithinTheBill(t *testing.T) {
 	e.check()
 	e.settle(time.Minute)
 	e.wantBill(plain, s.AccountID, 7, 7)
-	limit, err := e.Resurrect(e.ctx, parent, s.KeyID, 5*usd, 0)
+	limit, err := e.Resurrect(e.ctx, parent, s.KeyID, 0)
 	if err != nil || limit != 2*usd {
 		t.Fatalf("%d %v", limit, err)
 	}
@@ -156,8 +156,9 @@ func TestReopenNeedsRoom(t *testing.T) {
 			if c.before != nil {
 				c.before(e, s)
 			}
+			e.exec("UPDATE accounts SET run_max_micros = $1", c.runMax*usd)
 			e.exec("INSERT INTO cache_entries (key, run_id, state) SELECT sha256('example'), id, 'ready' FROM runs WHERE apify_run_id = $1", id)
-			err := e.Reopen(e.ctx, id, s.KeyID, c.runMax*usd)
+			err := e.Reopen(e.ctx, id, s.KeyID)
 			if !errors.Is(err, c.want) {
 				t.Errorf("%v, want %v", err, c.want)
 			}
@@ -179,18 +180,21 @@ func TestReopenOfARunningRun(t *testing.T) {
 	s, _ := e.limitedKey(e.account("Alpha", 5), 5)
 	e.plan("1", -1)
 	id := e.start(s)
-	e.must(e.Reopen(e.ctx, id, s.KeyID, usd))
+	// A lower limit per run is for what starts from now on.
+	e.exec("UPDATE accounts SET run_max_micros = 1000000")
+	e.must(e.Reopen(e.ctx, id, s.KeyID))
 	if got := e.spend(s.AccountID); got != 5*usd {
 		t.Errorf("holds %d", got)
 	}
 	// Once it has spent all of it there is nothing to go on with.
 	e.exec("UPDATE runs SET observed_micros = reserved_micros")
-	if err := e.Reopen(e.ctx, id, s.KeyID, usd); !errors.Is(err, ErrOverLimit) {
+	if err := e.Reopen(e.ctx, id, s.KeyID); !errors.Is(err, ErrOverLimit) {
 		t.Errorf("%v", err)
 	}
 	// Last month's run counts for this month when it goes on.
+	e.exec("UPDATE accounts SET run_max_micros = NULL")
 	e.exec("UPDATE runs SET observed_micros = 0, counted_at = now() - interval '40 days'")
-	e.must(e.Reopen(e.ctx, id, s.KeyID, 5*usd))
+	e.must(e.Reopen(e.ctx, id, s.KeyID))
 	if got := e.spend(s.AccountID); got != 5*usd {
 		t.Errorf("holds %d of this month", got)
 	}
@@ -199,7 +203,7 @@ func TestReopenOfARunningRun(t *testing.T) {
 	other.MaxMicros = usd
 	e.exec("UPDATE api_keys SET max_spend_micros = 100000000")
 	e.begin(other)
-	if err := e.Reopen(e.ctx, id, s.KeyID, 5*usd); !errors.Is(err, ErrOverLimit) {
+	if err := e.Reopen(e.ctx, id, s.KeyID); !errors.Is(err, ErrOverLimit) {
 		t.Errorf("%v", err)
 	}
 }
@@ -218,7 +222,7 @@ func TestReopenedChildHoldsBudget(t *testing.T) {
 	if got := e.spend(s.AccountID); got != 3*usd {
 		t.Fatalf("spent %d", got)
 	}
-	e.must(e.Reopen(e.ctx, child, s.KeyID, 5*usd))
+	e.must(e.Reopen(e.ctx, child, s.KeyID))
 	if got := e.spend(s.AccountID); got != 8*usd {
 		t.Errorf("holds %d", got)
 	}
@@ -236,7 +240,7 @@ func TestReopenAndStartsShareTheMonth(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 5 {
 		wg.Go(func() { _, _ = e.Begin(e.ctx, s) })
-		wg.Go(func() { _ = e.Reopen(e.ctx, id, s.KeyID, 5*usd) })
+		wg.Go(func() { _ = e.Reopen(e.ctx, id, s.KeyID) })
 	}
 	wg.Wait()
 	if got := e.spend(s.AccountID); got > 9*usd {

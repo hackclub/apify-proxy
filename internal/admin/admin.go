@@ -244,7 +244,7 @@ func (s *server) answer(w http.ResponseWriter, r *http.Request, status int, f fu
 		case errors.Is(err, store.ErrConflict):
 			status, message = http.StatusConflict, "already exists"
 		case errors.Is(err, billing.ErrDisabled), errors.Is(err, billing.ErrNotAllowed), errors.Is(err, billing.ErrNoOrg),
-			errors.Is(err, billing.ErrOpenRuns), errors.Is(err, billing.ErrOpenTransfers), errors.Is(err, billing.ErrUnpaid):
+			errors.Is(err, billing.ErrBound), errors.Is(err, billing.ErrUnpaid):
 			status, message = http.StatusConflict, err.Error()
 		}
 	}

@@ -3,10 +3,13 @@ package app
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/hackclub/apify-proxy/internal/fakeapify"
 	"github.com/hackclub/apify-proxy/internal/fakehcb"
@@ -113,43 +116,169 @@ func TestTokenRestartsARunWithinItsLimit(t *testing.T) {
 	}
 }
 
+// The cost of a run can change long after it was paid, when somebody reads the
+// run or starts it again. That belongs to the organization that had the run.
 func TestUsageStaysWithTheOrganizationThatHadIt(t *testing.T) {
-	e := newEnv(t, "BILLING_INTERVAL", "1h", "SETTLE_DELAYS", "10ms,20ms,2s")
+	for name, c := range map[string]struct {
+		first, later, op string
+		paid             int64
+		balance          string
+	}{
+		"higher":    {"2", "4", "", 400, "0"},
+		"lower":     {"2", "1", "", 200, "-1"},
+		"was free":  {"0", "3", "", 300, "0"},
+		"restarted": {"2", "4", "/resurrect", 400, "0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, "BILLING_INTERVAL", "1h")
+			e.costs(c.first)
+			b := e.operator("owner")
+			b.signInAdmin()
+			id := str(b.json(201, "POST", "/admin/api/accounts", `{"name":"Alpha","hcb_org_id":"org_child1"}`)["id"])
+			key := str(b.json(201, "POST", "/admin/api/accounts/"+id+"/keys", `{"name":"k","max_limit_usd":10}`)["key"])
+			stays := func(when string) {
+				t.Helper()
+				for _, org := range []string{"org_child2", ""} {
+					v := b.json(409, "PUT", "/admin/api/accounts/"+id, fmt.Sprintf(`{"name":"Alpha","hcb_org_id":%q}`, org))
+					if !strings.Contains(str(v["error"]), "Add another account") {
+						t.Errorf("%s: %v", when, v)
+					}
+				}
+				if a := b.json(200, "GET", "/admin/api/accounts/"+id, ""); a["hcb_org_id"] != "org_child1" {
+					t.Errorf("%s: %v", when, a)
+				}
+			}
+			run := str(e.must(key, "call-actor", `{"actor":"example/scraper","input":{}}`)["runId"])
+			stays("just started")
+			e.settled()
+			e.eventually("the run list", func() bool {
+				return e.count("SELECT count(*) FROM runs, reconcile_cursor WHERE finished_at > covered_until") == 0
+			})
+			b.json(200, "POST", "/admin/api/sweep", "")
+			stays("paid")
+			e.apify.SetCost(run, c.later)
+			if c.op != "" {
+				if r := e.proxy(key, "POST", "/v2/actor-runs/"+run+c.op, ""); r.status != 200 {
+					t.Fatalf("%d %s", r.status, r.body)
+				}
+				stays("restarted")
+				e.apify.Finish(run, "SUCCEEDED", c.later)
+			}
+			e.eventually("the correction", func() bool {
+				e.proxy(key, "GET", "/v2/actor-runs/"+run, "")
+				return e.count("SELECT count(*) FROM ledger_entries WHERE kind IN ('usage', 'adjustment')") == map[bool]int{true: 1, false: 2}[c.first == "0"]
+			})
+			e.settled()
+			b.json(200, "POST", "/admin/api/sweep", "")
+			if one, two := e.paid("org_child1"), e.paid("org_child2"); one != c.paid || two != 0 || e.balance(id) != c.balance {
+				t.Errorf("one paid %d, two paid %d, balance %s", one, two, e.balance(id))
+			}
+			// Everything else can change, and another account can take the other one.
+			b.json(200, "PUT", "/admin/api/accounts/"+id, `{"name":"Alpha","spend_limit_usd":"30","hcb_org_id":"org_child1"}`)
+			b.json(201, "POST", "/admin/api/accounts", `{"name":"Alpha two","hcb_org_id":"org_child2"}`)
+		})
+	}
+}
+
+// Before the first start nothing can come back.
+func TestUnusedAccountCanChangeItsOrganization(t *testing.T) {
+	e := newEnv(t, "BILLING_INTERVAL", "1h")
 	e.costs("2")
 	b := e.operator("owner")
 	b.signInAdmin()
 	id := str(b.json(201, "POST", "/admin/api/accounts", `{"name":"Alpha","hcb_org_id":"org_child1"}`)["id"])
-	key := str(b.json(201, "POST", "/admin/api/accounts/"+id+"/keys", `{"name":"k","max_limit_usd":10}`)["key"])
-	change := func(status int, org, words string) {
-		t.Helper()
-		if v := b.json(status, "PUT", "/admin/api/accounts/"+id, fmt.Sprintf(`{"name":"Alpha","hcb_org_id":%q}`, org)); status != 200 && !strings.Contains(str(v["error"]), words) {
-			t.Errorf("%v", v)
+	key := str(b.json(201, "POST", "/admin/api/accounts/"+id+"/keys", `{"name":"k"}`)["key"])
+	for _, org := range []string{"org_child2", "", "org_child1", "org_child2"} {
+		if a := b.json(200, "PUT", "/admin/api/accounts/"+id, fmt.Sprintf(`{"name":"Alpha","hcb_org_id":%q}`, org)); a["hcb_org_id"] != org {
+			t.Errorf("%q: %v", org, a)
 		}
 	}
 	e.must(key, "call-actor", `{"actor":"example/scraper","input":{}}`)
-	for _, org := range []string{"org_child2", ""} {
-		change(409, org, "cost is not final")
-	}
-	e.settled()
-	e.eventually("the run list", func() bool {
-		return e.count("SELECT count(*) FROM runs, reconcile_cursor WHERE finished_at > covered_until") == 0
-	})
-	for _, org := range []string{"org_child2", ""} {
-		change(409, org, "balance")
-	}
-	change(200, "org_child1", "")
-	// Everything else can change meanwhile.
-	b.json(200, "PUT", "/admin/api/accounts/"+id, `{"name":"Alpha","spend_limit_usd":"30"}`)
-	b.json(200, "POST", "/admin/api/sweep", "")
-	if e.paid("org_child1") != 200 {
-		t.Fatalf("%+v", e.hcb.Transfers())
-	}
-	change(200, "org_child2", "")
-	e.must(key, "call-actor", `{"actor":"example/scraper","input":{"n":2}}`)
 	e.settled()
 	b.json(200, "POST", "/admin/api/sweep", "")
-	if e.paid("org_child1") != 200 || e.paid("org_child2") != 200 {
+	if e.paid("org_child1") != 0 || e.paid("org_child2") != 200 {
 		t.Errorf("%+v", e.hcb.Transfers())
+	}
+}
+
+// The limits can change while a request waits for the account. What counts is
+// what they are once it has the lock.
+func TestLimitsAreReadUnderTheLock(t *testing.T) {
+	const lower, higher, ended = "UPDATE accounts SET run_max_micros = 2000000", "UPDATE accounts SET run_max_micros = 6000000", "UPDATE api_keys SET revoked_at = now()"
+	for _, c := range []struct {
+		op, before, change string
+		status             int
+		charge             string // the limit that goes to Apify
+	}{
+		{"reboot", "", lower, 402, ""},
+		{"metamorph?targetActorId=actPublic2", "", lower, 402, ""},
+		{"resurrect", "", lower, 200, "3"}, // it cost 1 and may cost 2 more
+		{"start", "", lower, 201, "2"},
+		{"reboot", lower, higher, 200, ""},
+		{"metamorph?targetActorId=actPublic2", lower, higher, 200, ""},
+		{"resurrect", lower, higher, 200, "7"},
+		{"start", lower, higher, 201, "2"}, // what the request was read as stays the most
+		{"reboot", "", ended, 402, ""},
+		{"resurrect", "", ended, 402, ""},
+		{"start", "", ended, 402, ""},
+	} {
+		t.Run(c.op+" "+c.before+" "+c.change, func(t *testing.T) {
+			e := newEnv(t, "BILLING_INTERVAL", "1h")
+			key := e.approved("org_child1", 20)
+			e.costs("1")
+			run := str(e.must(key, "call-actor", `{"actor":"example/scraper","input":{}}`)["runId"])
+			e.settled()
+			exec := func(tx pgx.Tx, sql string) error { _, err := tx.Exec(t.Context(), sql); return err }
+			if c.before != "" {
+				if err := e.store.InTx(t.Context(), func(tx pgx.Tx) error { return exec(tx, c.before) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			posts := func() (n int, last string) {
+				for _, r := range e.apify.Requests() {
+					if r.Method == "POST" {
+						n, last = n+1, r.Query
+					}
+				}
+				return n, last
+			}
+			sent, _ := posts()
+			done := make(chan reply, 1)
+			err := e.store.InTx(t.Context(), func(tx pgx.Tx) error {
+				if err := exec(tx, "SELECT FROM accounts WHERE token_org_id IS NOT NULL FOR UPDATE"); err != nil {
+					return err
+				}
+				path, body := "/v2/actor-runs/"+run+"/"+c.op, ""
+				if c.op == "start" {
+					path, body = "/v2/acts/actPublic1/runs", `{"n":2}`
+				}
+				go func() { done <- e.proxy(key, "POST", path, body) }()
+				e.eventually("the request waits", func() bool {
+					return e.count("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FOR NO KEY UPDATE%'") > 0
+				})
+				return exec(tx, c.change)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := <-done
+			if r.status != c.status && (c.change != ended || r.status/100 != 4) {
+				t.Fatalf("%d %s, want %d", r.status, r.body, c.status)
+			}
+			if r.status/100 == 4 {
+				if n, _ := posts(); n != sent {
+					t.Errorf("%d requests were sent", n-sent)
+				}
+				if n := e.count("SELECT count(*) FROM runs r JOIN cache_entries c ON c.run_id = r.id WHERE r.state = 'finished' AND c.state <> 'dead'"); n != 1 || e.count("SELECT count(*) FROM runs") != 1 {
+					t.Error("the refusal changed the run or its sharing")
+				}
+				return
+			}
+			n, last := posts()
+			if q, err := url.ParseQuery(last); err != nil || n == sent || q.Get("maxTotalChargeUsd") != c.charge {
+				t.Errorf("%d requests were sent, the last with %q, want the limit %q", n-sent, last, c.charge)
+			}
+		})
 	}
 }
 

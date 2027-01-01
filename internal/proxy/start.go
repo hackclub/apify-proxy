@@ -125,7 +125,8 @@ const (
 	maxConflicts = 10
 )
 
-// runMax is the most that one run of the caller may cost.
+// runMax is the most that one run of the caller may cost. It is from the sign-in
+// and describes the request. The runs service reads it again when it decides.
 func (h *Handler) runMax(c *call) int64 {
 	limit := h.Runs.RunMaxMicros
 	if c.id.RunMaxMicros != nil {
@@ -503,12 +504,12 @@ func (h *Handler) reopen(c *call, runID, op string) error {
 		if err != nil {
 			return err
 		}
-		limit, err := h.Runs.Resurrect(c.ctx, runID, c.id.KeyID, h.runMax(c), requested)
+		limit, err := h.Runs.Resurrect(c.ctx, runID, c.id.KeyID, requested)
 		if err != nil {
 			return startError(err)
 		}
 		query.Set("maxTotalChargeUsd", money.USD(limit))
-	} else if err := h.Runs.Reopen(c.ctx, runID, c.id.KeyID, h.runMax(c)); err != nil {
+	} else if err := h.Runs.Reopen(c.ctx, runID, c.id.KeyID); err != nil {
 		return startError(err)
 	}
 	// Like a start, this must be recorded even if the client leaves.

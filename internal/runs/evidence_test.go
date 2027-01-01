@@ -297,7 +297,7 @@ func TestResurrectKeepsTheObservedCost(t *testing.T) {
 	id := e.start(a)
 	e.fake.Finish(id, "SUCCEEDED", "3")
 	e.must(e.observeNow(id)) // too early to bill
-	limit, err := e.Resurrect(e.ctx, id, "", 5_000_000, 0)
+	limit, err := e.Resurrect(e.ctx, id, "", 0)
 	if err != nil || limit != 8_000_000 {
 		t.Errorf("limit %d, %v; want the cost so far plus 5", limit, err)
 	}
@@ -339,9 +339,9 @@ func TestMissingEndStillSettles(t *testing.T) {
 
 func TestMissingEndCountsPerExecution(t *testing.T) {
 	for name, again := range map[string]func(e *env, id string) error{
-		"reboot":    func(e *env, id string) error { return e.Reopen(e.ctx, id, "", 5_000_000) },
-		"metamorph": func(e *env, id string) error { return e.Reopen(e.ctx, id, "", 5_000_000) },
-		"resurrect": func(e *env, id string) error { _, err := e.Resurrect(e.ctx, id, "", 5_000_000, 0); return err },
+		"reboot":    func(e *env, id string) error { return e.Reopen(e.ctx, id, "") },
+		"metamorph": func(e *env, id string) error { return e.Reopen(e.ctx, id, "") },
+		"resurrect": func(e *env, id string) error { _, err := e.Resurrect(e.ctx, id, "", 0); return err },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)

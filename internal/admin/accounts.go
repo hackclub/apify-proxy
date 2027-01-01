@@ -215,10 +215,14 @@ func (s *server) updateAccount(r *http.Request) (any, error) {
 				return bad("this account holds the one-off tokens of its organization, so the organization cannot change")
 			}
 			// Old accounts can have the slug of the same organization.
-			if a.HCBOrgID != "" && (p == nil || !p.org.Is(a.HCBOrgID)) {
-				if err := s.Billing.Leave(r.Context(), tx, a.ID); err != nil {
-					return err
-				}
+			switch {
+			case a.HCBOrgID == "":
+				err = s.Billing.Join(r.Context(), tx, a.ID, p.org)
+			case p == nil || !p.org.Is(a.HCBOrgID):
+				err = s.Billing.Leave(r.Context(), tx, a.ID)
+			}
+			if err != nil {
+				return err
 			}
 		}
 		_, err = store.UpdateAccount(r.Context(), tx, a.ID, n)

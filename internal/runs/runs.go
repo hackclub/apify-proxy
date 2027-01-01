@@ -78,7 +78,8 @@ type Service struct {
 type Spec struct {
 	AccountID, KeyID string
 	ActorID, TaskID  string
-	// MaxMicros is the charge limit of the run.
+	// MaxMicros is the charge limit of the run. The limits that the account and
+	// the key have when it starts can lower it.
 	MaxMicros int64
 	// CacheKey shares the result with equal requests. Nil keeps it private.
 	CacheKey []byte
@@ -103,15 +104,15 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 	p := &Pending{Token: token}
 	err = s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		// The lock makes concurrent starts see each other's reservations.
-		payer, budget, err := lockBudget(ctx, tx, spec.AccountID)
+		b, err := s.lockBudget(ctx, tx, spec.AccountID, spec.KeyID)
 		if err != nil {
 			return err
 		}
-		spent, err := MonthSpend(ctx, tx, payer, "")
+		spent, err := MonthSpend(ctx, tx, b.payer, "")
 		if err != nil {
 			return err
 		}
-		if p.MaxMicros = min(spec.MaxMicros, budget-spent); p.MaxMicros <= 0 {
+		if p.MaxMicros = min(spec.MaxMicros, b.run, b.month-spent); p.MaxMicros <= 0 {
 			return ErrOverLimit
 		}
 		// Every start with this key holds the same lock on the account, so
@@ -392,9 +393,9 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker
 //
 // Apify keeps the charge limit that the run had, so the proxy cannot lower it
 // here as Resurrect does. A run that ended gets its whole limit back, which has
-// to fit what the month, the key and runMax have room for now. A run that is
+// to fit what the month, the key and the limit per run have room for now. A run that is
 // still going holds its limit already. It only needs something left to spend.
-func (s *Service) Reopen(ctx context.Context, apifyRunID, key string, runMax int64) error {
+func (s *Service) Reopen(ctx context.Context, apifyRunID, key string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var row, account, owner string
 		err := tx.QueryRow(ctx, "SELECT id, account_id, coalesce(api_key_id::text, '') FROM runs WHERE apify_run_id = $1", apifyRunID).
@@ -402,7 +403,7 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string, runMax int
 		if err != nil {
 			return store.Translate(err)
 		}
-		account, budget, err := lockBudget(ctx, tx, account)
+		b, err := s.lockBudget(ctx, tx, account, key)
 		if err != nil {
 			return err
 		}
@@ -418,7 +419,7 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string, runMax int
 		if err != nil {
 			return err
 		}
-		others, err := MonthSpend(ctx, tx, account, row)
+		others, err := MonthSpend(ctx, tx, b.payer, row)
 		if err != nil {
 			return err
 		}
@@ -429,10 +430,10 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string, runMax int
 		if !limited {
 			left = math.MaxInt64
 		}
-		month := budget - others
+		month := b.month - others
 		if again && reserved == 0 {
 			// A run that another run started never had a limit of its own.
-			reserved = max(0, min(known+runMax, month, left))
+			reserved = max(0, min(known+b.run, month, left))
 		}
 		need := known + 1
 		if again {
@@ -445,7 +446,7 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID, key string, runMax int
 			return ErrKeyLimit
 		case reserved > 0 && known >= reserved:
 			return ErrRunLimit
-		case again && reserved-known > runMax:
+		case again && reserved-known > b.run:
 			return ErrRunLimit
 		}
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
