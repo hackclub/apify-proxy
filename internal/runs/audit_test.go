@@ -133,3 +133,28 @@ func TestDatabaseFailureAfterStartIsRecovered(t *testing.T) {
 		t.Errorf("ledger %d", got)
 	}
 }
+
+func TestStaleReadDoesNotSettleAResurrectedRun(t *testing.T) {
+	e := newEnv(t)
+	a := e.account("Alpha", 50)
+	id := e.start(a)
+	e.age(48 * time.Hour)
+	e.check()
+	old, err := e.Client.Run(e.ctx, id, 0)
+	old = need(t, old, err)
+	if _, err := e.Resurrect(e.ctx, id, 5_000_000, 0); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := e.Client.Exchange(e.ctx, "POST", "/v2/actor-runs/"+id+"/resurrect", nil, nil, nil)
+	if err != nil || resp == nil || resp.Status != 200 {
+		t.Fatal(err)
+	}
+	// A read from before the resurrection is recorded after it.
+	e.must(e.Observe(e.ctx, old))
+	e.fake.Finish(id, "SUCCEEDED", "0.90")
+	e.age(48 * time.Hour)
+	e.check()
+	if got := e.ledger(a.AccountID); got != 900_000 {
+		t.Errorf("ledger %d; the cost after the resurrection is lost", got)
+	}
+}

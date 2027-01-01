@@ -6,6 +6,8 @@ ALTER TABLE runs
     ADD COLUMN cost_micros     bigint CHECK (cost_micros >= 0),
     -- The month that the run counts against.
     ADD COLUMN counted_at      timestamptz NOT NULL DEFAULT now(),
+    -- When the run last started again. Its cost is final only some time later.
+    ADD COLUMN reopened_at     timestamptz,
     -- When to read the run upstream again. NULL once its cost is final.
     ADD COLUMN check_at        timestamptz,
     -- Why an operator has to look at the run.

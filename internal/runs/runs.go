@@ -316,7 +316,7 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID string) error {
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL,
+		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reopened_at = now(),
 			check_at = now() + make_interval(secs => $2) WHERE apify_run_id = $1`, apifyRunID, s.PollEvery.Seconds())
 		return err
 	})

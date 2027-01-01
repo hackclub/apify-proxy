@@ -79,3 +79,23 @@ func TestDeletingARunWaitsForItsBill(t *testing.T) {
 		t.Errorf("billed %d", n)
 	}
 }
+
+func TestRevokingAKeyDuringARunKeepsTheBill(t *testing.T) {
+	e := newEnv(t)
+	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: -1} }
+	a := e.caller("Alpha")
+	id := a.want(201, "POST", runs1, "{}").id(t)
+	if err := e.store.RevokeAPIKey(e.ctx, a.keyID); err != nil {
+		t.Fatal(err)
+	}
+	a.want(401, "GET", "/v2/actor-runs/"+id, "")
+	a.want(401, "POST", runs1, "{}")
+	e.fake.Finish(id, "SUCCEEDED", "0.2")
+	e.age(48 * time.Hour)
+	if _, err := e.h.Runs.CheckDue(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("SELECT sum(amount_micros)::int FROM ledger_entries"); n != 200_000 {
+		t.Errorf("billed %d", n)
+	}
+}

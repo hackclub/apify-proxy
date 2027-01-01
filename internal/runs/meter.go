@@ -58,6 +58,15 @@ func lockBudget(ctx context.Context, tx pgx.Tx, account string) (int64, error) {
 // schedule decides when to read a run again, and records its cost when due.
 func (s *Service) schedule(ctx context.Context, tx pgx.Tx, row, account string, run *apify.Run, finished *time.Time) error {
 	now := time.Now()
+	var reopened *time.Time
+	if err := tx.QueryRow(ctx, "SELECT reopened_at FROM runs WHERE id = $1", row).Scan(&reopened); err != nil {
+		return err
+	}
+	if finished != nil && reopened != nil && finished.Before(*reopened) {
+		// This may be a copy from before the run started again. Counting from
+		// then makes sure that the run is read again.
+		finished = reopened
+	}
 	if finished == nil {
 		_, err := tx.Exec(ctx, "UPDATE runs SET check_at = $2, problem = '' WHERE id = $1", row, now.Add(s.PollEvery))
 		return err
@@ -298,7 +307,7 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID string, runMax, requ
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reserved_micros = $2, counted_at = now(),
+		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reserved_micros = $2, counted_at = now(), reopened_at = now(),
 			check_at = now() + make_interval(secs => $3), problem = '' WHERE id = $1`, row, limit, s.PollEvery.Seconds())
 		return err
 	})
