@@ -172,12 +172,12 @@ func (b *Billing) FinishLink(ctx context.Context, state, code, cookie string) ([
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, b.refusal(ctx, state)
 	}
-	scope, known := scopes[p]
-	if err == nil && !known {
-		return nil, ErrBadState
-	}
 	if err != nil {
 		return nil, err
+	}
+	scope, known := scopes[p]
+	if !known { // expired
+		return nil, ErrBadState
 	}
 	token, err := b.exchange(ctx, scope, state, code, verifier)
 	if err != nil {

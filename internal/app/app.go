@@ -155,7 +155,7 @@ func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	names, err := a.billing.FinishLink(r.Context(), q.Get("state"), q.Get("code"), secret)
 	if missing == nil && !errors.Is(err, billing.ErrBrowser) {
-		http.SetCookie(w, gone) // the link is used up
+		http.SetCookie(w, gone) // used up, or the page says to ask for a new link
 	}
 	switch {
 	case err == nil:

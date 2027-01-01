@@ -179,10 +179,13 @@ func TestBadLinkCookies(t *testing.T) {
 }
 
 func TestStaleLinks(t *testing.T) {
-	for name, sql := range map[string]string{
-		"expired": "UPDATE oauth_states SET expires_at = now() - interval '1 second'",
+	for name, c := range map[string]struct {
+		sql    string
+		status int
+	}{
+		"expired": {"UPDATE oauth_states SET expires_at = now() - interval '1 second'", 400},
 		// Nobody knows which browser started it.
-		"from before the upgrade": "UPDATE oauth_states SET browser_hash = NULL",
+		"from before the upgrade": {"UPDATE oauth_states SET browser_hash = NULL", 403},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, "BILLING_INTERVAL", "1h")
@@ -191,11 +194,11 @@ func TestStaleLinks(t *testing.T) {
 				t.Fatalf("%d %s", r.status, r.body)
 			}
 			back := e.approve(a.startLink("service"), "service")
-			if _, err := e.store.Pool.Exec(t.Context(), sql); err != nil {
+			if _, err := e.store.Pool.Exec(t.Context(), c.sql); err != nil {
 				t.Fatal(err)
 			}
-			if r := a.send("GET", back, ""); r.status != 400 && r.status != 403 {
-				t.Errorf("%d %s", r.status, r.body)
+			if r := a.send("GET", back, ""); r.status != c.status {
+				t.Errorf("%d %s, want %d", r.status, r.body, c.status)
 			}
 			if n := e.count("SELECT count(*) FROM hcb_connections"); n != 1 || e.count("SELECT count(*) FROM hcb_connections WHERE status = 'active'") != 1 {
 				t.Errorf("%d connections", n)
