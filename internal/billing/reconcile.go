@@ -52,6 +52,25 @@ func (p payment) mismatch(x *hcb.Transfer) string {
 	return ""
 }
 
+// conflict is mismatch for an answer that is incomplete. Only what is there can
+// contradict the payment; what is missing says nothing.
+func (p payment) conflict(x *hcb.Transfer) string {
+	there := func(o hcb.Org) bool { return o.ID != "" || o.Slug != "" }
+	switch {
+	case x.AmountCents != 0 && x.AmountCents != p.cents:
+		return "another amount"
+	case there(x.From) && !x.From.Is(p.from):
+		return "another sender"
+	case there(x.To) && !x.To.Is(p.to):
+		return "another recipient"
+	case x.Reason != "" && !strings.Contains(x.Reason, p.token):
+		return "another name"
+	case x.Status != "" && !x.Dead() && !x.Settled() && x.Status != "pending":
+		return "a status that the proxy does not know"
+	}
+	return ""
+}
+
 // Reconcile looks unknown transfers up in the parent's ledger, and follows
 // accepted transfers until HCB has reviewed them.
 func (b *Billing) Reconcile(ctx context.Context) error {

@@ -240,8 +240,12 @@ func (b *Billing) claim(ctx context.Context, account, from string, manual bool) 
 func (b *Billing) record(ctx context.Context, t *transfer, sent *hcb.Transfer, err error) (string, error) {
 	log := b.Log.With("transfer", t.id, "account_id", t.account, "cents", t.cents)
 	wrong := ""
-	if err == nil && sent != nil {
-		wrong = t.mismatch(sent)
+	if sent != nil {
+		if err == nil {
+			wrong = t.mismatch(sent)
+		} else {
+			wrong = t.conflict(sent)
+		}
 	}
 	switch {
 	case sent != nil && wrong != "":

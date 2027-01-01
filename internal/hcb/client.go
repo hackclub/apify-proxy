@@ -145,17 +145,28 @@ func (c *Client) Organizations(ctx context.Context, access string) ([]Org, error
 
 // CreateTransfer moves money. HCB has no idempotency key: after any error for
 // which NotExecuted is false, the transfer may exist.
+//
+// A successful answer that is broken or incomplete returns an error together
+// with the fields that could be read. They can show that HCB made another
+// transfer, but not that it made this one.
 func (c *Client) CreateTransfer(ctx context.Context, access, from, to string, cents int64, name string) (*Transfer, error) {
 	body, err := json.Marshal(map[string]any{"to_organization_id": to, "amount_cents": cents, "name": name})
 	if err != nil {
 		return nil, err
 	}
+	raw, err := c.send(ctx, http.MethodPost, "/api/v4/organizations/"+url.PathEscape(from)+"/transfers", access, "application/json", body)
+	if err != nil {
+		if len(raw) == 0 {
+			return nil, err
+		}
+		return partial(raw), err
+	}
 	var out Transfer
-	if err := c.do(ctx, http.MethodPost, "/api/v4/organizations/"+url.PathEscape(from)+"/transfers", access, "application/json", body, &out); err != nil {
-		return nil, err
+	if err := decode(raw, &out); err != nil {
+		return partial(raw), err
 	}
 	if out.ID == "" || out.Status == "" {
-		return nil, errors.New("HCB returned an incomplete transfer")
+		return partial(raw), errors.New("HCB returned an incomplete transfer")
 	}
 	return &out, nil
 }
@@ -221,9 +232,26 @@ func (c *Client) Transaction(ctx context.Context, access, id string) (*Transacti
 }
 
 func (c *Client) do(ctx context.Context, method, path, access, contentType string, body []byte, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, bytes.NewReader(body))
+	raw, err := c.send(ctx, method, path, access, contentType, body)
 	if err != nil {
 		return err
+	}
+	return decode(raw, out)
+}
+
+func decode(raw []byte, out any) error {
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("decode HCB response: %w", err)
+	}
+	return nil
+}
+
+// send returns the body of a successful answer. When the body breaks off, it
+// returns the part that arrived and an error.
+func (c *Client) send(ctx context.Context, method, path, access, contentType string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -237,10 +265,10 @@ func (c *Client) do(ctx context.Context, method, path, access, contentType strin
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp == nil {
-		return errors.New("no response")
+		return nil, errors.New("no response")
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
@@ -253,16 +281,13 @@ func (c *Client) do(ctx context.Context, method, path, access, contentType strin
 		if json.Unmarshal(raw, &detail) == nil {
 			e.Code, e.Messages = detail.Error, detail.Messages
 		}
-		return e
+		return nil, e
 	}
 	if err != nil {
-		return err
+		return raw, err
 	}
 	if len(raw) > maxBody {
-		return errors.New("HCB response is too large")
+		return raw, errors.New("HCB response is too large")
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("decode HCB response: %w", err)
-	}
-	return nil
+	return raw, nil
 }
