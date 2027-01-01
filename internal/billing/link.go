@@ -212,7 +212,7 @@ func (b *Billing) connection(ctx context.Context, p Purpose, org string) (id str
 func (b *Billing) accessToken(ctx context.Context, id, refused string) (string, error) {
 	// Losing a new refresh token breaks the connection, so the client leaving
 	// does not interrupt this.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	ctx, cancel := b.Grace.Detach(ctx, time.Minute)
 	defer cancel()
 	var token string
 	var fresh *hcb.Token
@@ -255,6 +255,8 @@ func (b *Billing) accessToken(ctx context.Context, id, refused string) (string, 
 		return token, err
 	}
 	// The old pair is dead at HCB. Try hard to keep the new one.
+	ctx, done := b.Grace.Record(ctx)
+	defer done()
 	for i := 0; err != nil && i < 5; i++ {
 		b.Log.Error("new HCB tokens could not be saved; trying again", "connection", id, "err", err)
 		time.Sleep(time.Duration(i+1) * 200 * time.Millisecond)

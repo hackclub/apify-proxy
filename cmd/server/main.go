@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -29,13 +28,15 @@ func main() {
 }
 
 // Container platforms usually kill a process 30 seconds after the stop signal.
-// Both steps together must leave some of that time.
+// All steps together must leave some of that time.
 const (
 	// linger is how long new requests are still accepted after a stop signal,
 	// because load balancers need a moment to notice it.
 	linger = 3 * time.Second
-	// drain is how long open requests may then take to finish.
-	drain = 20 * time.Second
+	// drain is how long open requests and background work may then take.
+	drain = 17 * time.Second
+	// settle is how long it may take to record what was cut off after that.
+	settle = 5 * time.Second
 )
 
 func run() error {
@@ -54,7 +55,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer s.Close()
+	finished := true
+	defer func() {
+		// Closing waits for every connection, so it could take forever.
+		if finished {
+			s.Close()
+		}
+	}()
 	if err := prepare(ctx, s, cfg.MigrateOnStart, log); err != nil {
 		return err
 	}
@@ -73,13 +80,48 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	var wg sync.WaitGroup
-	wg.Go(func() { a.Work(ctx) })
 	log.Info("listening", "port", cfg.Port, "billing_enabled", cfg.BillingEnabled)
-	err = serve(ctx, srv, l, linger, drain)
-	stop()
-	wg.Wait()
+	finished, err = operate(ctx, srv, l, a, limits{linger, drain, settle})
+	if !finished {
+		log.Warn("stopped before all work was recorded; the next start recovers it")
+	}
 	return err
+}
+
+// limits say how long each step of stopping may take.
+type limits struct{ linger, drain, settle time.Duration }
+
+// worker does the background work.
+type worker interface {
+	// Work runs jobs until ctx ends.
+	Work(ctx context.Context)
+	// End cuts work that outlived ctx, and Wait waits until it is recorded.
+	End()
+	Wait(ctx context.Context) bool
+}
+
+// operate serves and works until ctx ends. It then returns within the limits,
+// and reports whether all work had finished.
+func operate(ctx context.Context, srv *http.Server, l net.Listener, w worker, t limits) (finished bool, err error) {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	last, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	// One clock for everything, started by the signal.
+	context.AfterFunc(ctx, func() {
+		time.AfterFunc(t.linger+t.drain, w.End)
+		time.AfterFunc(t.linger+t.drain+t.settle, cancel)
+	})
+	worked := make(chan struct{})
+	go func() { w.Work(ctx); close(worked) }()
+	err = serve(ctx, srv, l, t.linger, t.drain)
+	stop()
+	select {
+	case <-worked:
+		return w.Wait(last), err
+	case <-last.Done():
+		return false, err
+	}
 }
 
 // prepare makes sure that the schema fits this version.

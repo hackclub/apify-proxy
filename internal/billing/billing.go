@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/hackclub/apify-proxy/internal/grace"
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/money"
 	"github.com/hackclub/apify-proxy/internal/secret"
@@ -57,6 +58,8 @@ type Billing struct {
 	Interval time.Duration
 	// Window is how long a lost transfer may take to appear in the ledger.
 	Window time.Duration
+	// Grace holds the work that goes on after a caller left.
+	Grace *grace.Group
 }
 
 // Balance is what an account owes, in micro-USD. It is negative for a credit.
@@ -157,15 +160,24 @@ func (b *Billing) charge(ctx context.Context, account string, manual bool) (stri
 		return "", err
 	}
 	// From here the outcome must be recorded, even during a shutdown.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	caller := ctx
+	ctx, cancel := b.Grace.Detach(ctx, 2*time.Minute)
 	defer cancel()
 	var sent *hcb.Transfer
 	err = b.call(ctx, connection, func(access string) (err error) {
+		if caller.Err() != nil || ctx.Err() != nil {
+			return errStopped
+		}
 		sent, err = b.HCB.CreateTransfer(ctx, access, t.from, t.to, t.cents, "Apify usage "+t.token)
 		return err
 	})
-	return b.record(ctx, t, sent, err)
+	record, done := b.Grace.Record(ctx)
+	defer done()
+	return b.record(record, t, sent, err)
 }
+
+// errStopped means that the service stops, so nothing was sent.
+var errStopped = errors.New("the service stopped before the transfer was sent")
 
 // claim commits a pending transfer before anything is sent. It returns nil when
 // nothing is due.
@@ -240,6 +252,11 @@ func (b *Billing) record(ctx context.Context, t *transfer, sent *hcb.Transfer, e
 	case err == nil && sent != nil:
 		log.Info("transfer completed", "hcb_transfer", sent.ID)
 		return StateCompleted, b.complete(ctx, t.id, sent)
+	case errors.Is(err, errStopped):
+		// HCB had no part in this, so it is no failed attempt.
+		_, err := b.Store.Pool.Exec(ctx, `UPDATE hcb_transfers SET state = 'failed', attempts = greatest(attempts - 1, 0), next_attempt_at = now(), last_error = $2
+			WHERE id = $1 AND state = 'pending'`, t.id, errStopped.Error())
+		return StateFailed, err
 	case errors.Is(err, errReconnect):
 		return StateFailed, b.fail(ctx, t, err.Error(), "The HCB connection stopped working. Connect it again, then retry.")
 	case !errors.Is(err, errNoToken) && !hcb.NotExecuted(err):

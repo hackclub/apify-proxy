@@ -29,7 +29,7 @@ You need Go 1.27, Postgres 16 or newer, and an Apify API token.
 - **Settings** come from environment variables only. The server listens on `PORT`, 8080 by default.
 - **Migrations.** Run `migrate` before each new version. If your platform has no step for that, set `MIGRATE_ON_START=true`. Several replicas may start at once.
 - **Health.** `GET /health` answers 200, or 503 when the database is unreachable. Use it for readiness and startup checks. Do not use it for liveness, because a restart does not repair the database.
-- **Stopping.** After SIGTERM the server accepts requests for 3 more seconds, then gives open ones 20 seconds. Allow it 30. Runs and transfers in progress continue after the restart.
+- **Stopping.** After SIGTERM the server accepts requests for 3 more seconds, gives open requests and background work 17 more, and exits after 25 at the latest. Allow it 30. A start or transfer that was cut off is looked up after the restart, not sent again.
 
 ### Turn billing on
 
@@ -41,10 +41,11 @@ Usage is recorded from the start, but money only moves when `BILLING_ENABLED=tru
 
 ## What clients notice
 
-- **Cache.** Responses to starts have `X-Apify-Proxy-Cache: HIT`, `MISS` or `BYPASS`, and `X-Apify-Proxy-Run-Id`. Two starts are equal when Actor, options and JSON input are equal. Only successful runs with useful dataset items are shared. `Cache-Control: no-cache` forces a new run, `no-store` also keeps its result private, and `max-age=60` accepts results up to a minute old. Starts with ad-hoc `webhooks` are never shared. **Sharing crosses accounts:** another account that sends the same input can read the same run. Use `no-store`, or a cache age of 0 on the account or key, for private work.
-- **Limits.** Every run gets a `maxTotalChargeUsd`: what the client asked for, within the account's limit per run and what is left of its monthly limit. A start over the limit gets status 402. Apify enforces this value only for some pricing models, so the proxy also aborts runs that it sees over their limit.
+- **Cache.** Responses to starts have `X-Apify-Proxy-Cache: HIT`, `MISS` or `BYPASS`, and `X-Apify-Proxy-Run-Id`. Two starts are equal when Actor, options and JSON input are equal. Only successful runs with useful dataset items are shared. `Cache-Control: no-cache` forces a new run, `no-store` also keeps its result private, and `max-age=60` accepts results up to a minute old. Starts with ad-hoc `webhooks` are never shared. **Sharing crosses accounts:** another account that sends the same input can read the same run. Use `no-store`, or a cache age of 0 on the account or key, for private work. Read access to a shared run lasts a day, or the cache age if that is longer. It ends at once when the owner writes to the run's storages, starts it again or deletes it.
+- **Limits.** Every run gets a `maxTotalChargeUsd`: what the client asked for, within the account's limit per run and what is left of its monthly limit. A start over the limit gets status 402. Apify enforces this value only for some pricing models, so the proxy also aborts runs that it sees over their limit. Runs that an Actor starts by itself count with what they have cost so far.
 - **Isolation.** Other accounts' runs and storages look like they do not exist. Lists show only the caller's own. Private Actors and saved tasks of the shared account need a grant on the admin site. Actors run with limited permissions unless `ALLOW_FULL_PERMISSION_ACTORS=true`, because a full-permission run can read everything in the shared account.
 - **Shared storage IDs.** The proxy checks IDs in requests, not inside run input. An Actor whose input names a storage ID of the shared account may be able to read it, so treat storage IDs as secrets.
+- **Sync endpoints** answer 408 after `SYNC_TIMEOUT`, as Apify does. The run goes on and is billed, and the same request finds it again.
 - **Not supported.** Anything that affects the whole shared account: building or editing Actors, schedules, webhooks, account settings, and the `method` query parameter. [`internal/policy/testdata/routes.txt`](internal/policy/testdata/routes.txt) lists every operation.
 - **Deleting a run** works once its cost is final, a day after it ends.
 
@@ -53,7 +54,7 @@ Usage is recorded from the start, but money only moves when `BILLING_ENABLED=tru
 1. A start reserves its maximum cost against the monthly limit, before anything is sent.
 2. After the run ends, its cost is read at 10 seconds, 1 hour and 24 hours. Each change adds a ledger entry. Entries are never edited.
 3. Once a day, each account that owes at least `BILLING_MIN_CENTS` pays the whole cents to the parent organization. Fractions of a cent stay on the balance.
-4. HCB has no idempotency keys. So every transfer is stored first and carries a unique token in its name. If the answer is lost, the transfer is *unknown* and is not sent again until the parent's ledger shows that it did not happen.
+4. HCB has no idempotency keys. So every transfer is stored first and carries a unique token in its name. If the answer is lost, the transfer is *unknown* and is not sent again until a complete ledger of the parent shows that it did not happen. Anything odd in an answer or in the ledger leaves it *unknown*.
 5. A refused transfer is tried five times with growing pauses. Then the account is suspended until it pays.
 
 The **Attention** page lists what needs a person: unclear transfers, runs that nobody started through the proxy, and runs whose cost is lost.

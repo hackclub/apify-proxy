@@ -60,8 +60,8 @@ func TestPrepareMigratesFromSeveralReplicas(t *testing.T) {
 
 // Platforms kill a process about 30 seconds after the stop signal.
 func TestDrainLeavesTimeBeforeTheKill(t *testing.T) {
-	if linger+drain > 25*time.Second {
-		t.Errorf("stopping can take %s", linger+drain)
+	if linger+drain+settle > 26*time.Second {
+		t.Errorf("stopping can take %s", linger+drain+settle)
 	}
 }
 

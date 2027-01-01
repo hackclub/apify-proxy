@@ -499,7 +499,7 @@ func (h *Handler) reopen(c *call, runID, op string) error {
 		return startError(err)
 	}
 	// Like a start, this must be recorded even if the client leaves.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 90*time.Second)
+	ctx, cancel := h.Runs.Grace.Detach(c.ctx, 90*time.Second)
 	defer cancel()
 	b, err := h.Client.Exchange(ctx, http.MethodPost, "/v2/actor-runs/"+url.PathEscape(runID)+"/"+op, query, upstreamHeader(c.r.Header), body)
 	if err != nil {

@@ -18,6 +18,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/apify"
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/config"
+	"github.com/hackclub/apify-proxy/internal/grace"
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/logx"
 	"github.com/hackclub/apify-proxy/internal/proxy"
@@ -31,6 +32,7 @@ type App struct {
 	cfg     *config.Config
 	store   *store.Store
 	log     *slog.Logger
+	grace   *grace.Group
 	runs    *runs.Service
 	billing *billing.Billing
 	handler http.Handler
@@ -49,13 +51,13 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &App{cfg: cfg, store: s, log: log}
-	a.runs = &runs.Service{Store: s, Client: client, Log: log, RunMaxMicros: cfg.DefaultRunMaxMicros, SettleDelays: cfg.SettleDelays, PollEvery: pollEvery}
+	a := &App{cfg: cfg, store: s, log: log, grace: grace.New()}
+	a.runs = &runs.Service{Store: s, Client: client, Log: log, RunMaxMicros: cfg.DefaultRunMaxMicros, SettleDelays: cfg.SettleDelays, PollEvery: pollEvery, Grace: a.grace}
 	a.billing = &billing.Billing{
 		Store: s, Box: box, Log: log, Enabled: cfg.BillingEnabled, ParentOrg: cfg.HCBParentOrgID,
 		HCB: &hcb.Client{Base: cfg.HCBBaseURL, ClientID: cfg.HCBClientID, ClientSecret: cfg.HCBClientSecret,
 			RedirectURL: cfg.PublicURL + "/oauth/hcb/callback", HTTP: &http.Client{Timeout: 30 * time.Second}},
-		MinCents: cfg.BillingMinCents, Interval: cfg.BillingInterval, Window: cfg.ReconcileWindow,
+		MinCents: cfg.BillingMinCents, Interval: cfg.BillingInterval, Window: cfg.ReconcileWindow, Grace: a.grace,
 	}
 	api := proxy.New(proxy.Options{
 		Store: s, Client: client, Log: log, Runs: a.runs, CacheTTL: cfg.CacheDefaultTTL, MaxBodyBytes: cfg.MaxBodyBytes,
@@ -76,6 +78,13 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 	a.handler = logx.Requests(log, mux)
 	return a, nil
 }
+
+// End cuts requests to Apify and HCB that outlived their callers. What is not
+// known yet is recorded as uncertain and looked up after the next start.
+func (a *App) End() { a.grace.End() }
+
+// Wait returns true once that work is recorded, or false when ctx ends first.
+func (a *App) Wait(ctx context.Context) bool { return a.grace.Wait(ctx) }
 
 // Handler serves every route.
 func (a *App) Handler() http.Handler { return a.handler }
