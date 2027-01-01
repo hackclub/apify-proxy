@@ -52,6 +52,23 @@ func TestEveryUpstreamOperation(t *testing.T) {
 	}
 }
 
+// The route is for the logs, so it names no parameter's value.
+func TestRouteOfAMatch(t *testing.T) {
+	for _, r := range Routes() {
+		method, pattern, _ := strings.Cut(r, " ")
+		m, ok := Classify(method, param.ReplaceAllString(pattern, "ex4mple"))
+		if !ok || m.Route != pattern {
+			t.Errorf("%s: %q %v", r, m.Route, ok)
+		}
+	}
+	if m, _ := Classify("GET", "/v2/acts/ex4mple"); m.Route != "/v2/actors/{actor}" {
+		t.Errorf("%q", m.Route)
+	}
+	if m, ok := Classify("GET", "/v2/datasets/ex4mple/ex4mple"); ok || m.Route != "" {
+		t.Errorf("%q", m.Route)
+	}
+}
+
 func TestDeniesOddPaths(t *testing.T) {
 	for _, path := range []string{
 		"/", "/v2", "/v2/", "/v1/actor-runs", "/v2/unknown", "/v2//actor-runs", "/v2/actor-runs/", "/v2/datasets/../users/me",
@@ -95,6 +112,7 @@ func TestClassifyFields(t *testing.T) {
 	}
 	for _, c := range cases {
 		got, ok := Classify(c.method, c.path)
+		got.Route = "" // see TestRouteOfAMatch
 		if !ok || got != c.want {
 			t.Errorf("%s %s = %+v %v, want %+v", c.method, c.path, got, ok, c.want)
 		}

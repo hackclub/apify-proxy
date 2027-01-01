@@ -52,5 +52,6 @@
 - **Ledger entries are append-only.** Correct with a new entry.
 - **Budget checks hold the account's row lock.** Refreshing HCB tokens holds the connection's row lock, because each refresh token works once.
 - **Never store or log plaintext** run input, API keys or OAuth tokens. Hash inputs and API keys. Encrypt OAuth tokens before storing them. Add new secrets to `config.Config.Secrets`.
+- **Never log a path.** It can hold storage IDs, names and record keys. Log `logx.Route`, which is the pattern that matched. `logx.Err` removes them from the URLs in errors.
 - **Migrations only go forward.** Add `migrations/NNNN_name.up.sql`; never edit one that was released.
 - Use invented names and `example.com` in tests and docs.

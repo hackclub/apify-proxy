@@ -93,11 +93,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	m, allowed := policy.Classify(r.Method, r.URL.EscapedPath())
+	if allowed {
+		// The request log reads it from this request, as http.ServeMux sets it,
+		// so this has to come before any copy.
+		r.Pattern = m.Route
+	}
 	if h.ClientIPHeader != "" {
 		r = r.Clone(r.Context())
 		r.Header.Del(h.ClientIPHeader)
 	}
-	if err := h.serve(w, r); err != nil {
+	if err := h.serve(w, r, m, allowed); err != nil {
 		h.answerError(w, r.Context(), err)
 	}
 }
@@ -125,7 +131,7 @@ func (h *Handler) answerError(w http.ResponseWriter, ctx context.Context, err er
 	writeError(w, http.StatusServiceUnavailable, "proxy-unavailable", "The proxy could not process the request. Try again later.")
 }
 
-func (h *Handler) serve(w http.ResponseWriter, r *http.Request) error {
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request, m policy.Match, allowed bool) error {
 	key, query, err := auth.Credential(r)
 	switch {
 	case errors.Is(err, auth.ErrNoCredential):
@@ -143,8 +149,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	logx.SetAccount(r.Context(), id.PayerID)
-	m, ok := policy.Classify(r.Method, r.URL.EscapedPath())
-	if !ok {
+	if !allowed {
 		return fail(http.StatusForbidden, "operation-not-allowed", "This proxy does not support this operation.")
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, h.MaxBodyBytes)

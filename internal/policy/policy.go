@@ -46,7 +46,10 @@ const (
 
 // Match is an allowed operation with its path parameters.
 type Match struct {
-	Kind    Kind
+	Kind Kind
+	// Route is the pattern that the path matched. Unlike the path it can be
+	// logged.
+	Route   string
 	Actor   string
 	Task    string
 	Run     string // a run ID, or "last"
@@ -194,6 +197,7 @@ func Classify(method, escapedPath string) (Match, bool) {
 
 func (r route) bind(segments []string) (Match, bool) {
 	m := r.match
+	m.Route = "/" + strings.Join(r.segments, "/")
 	restAt := -1
 	for i, want := range r.segments {
 		got := segments[i]

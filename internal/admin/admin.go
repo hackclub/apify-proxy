@@ -22,6 +22,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/approve"
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/hcb"
+	"github.com/hackclub/apify-proxy/internal/logx"
 	"github.com/hackclub/apify-proxy/internal/money"
 	"github.com/hackclub/apify-proxy/internal/network"
 	"github.com/hackclub/apify-proxy/internal/runs"
@@ -278,7 +279,7 @@ func (s *server) answer(w http.ResponseWriter, r *http.Request, status int, f fu
 		}
 	}
 	if status >= 500 {
-		s.Log.Error("admin request failed", "path", r.URL.Path, "err", err)
+		s.Log.Error("admin request failed", "route", logx.Route(r), "err", err)
 	}
 	writeJSON(w, status, object{"error": message})
 }

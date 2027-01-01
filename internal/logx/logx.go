@@ -17,7 +17,7 @@ import (
 var secretPatterns = regexp.MustCompile(`apxc?_[A-Za-z0-9_-]+|apify_(?:api|proxy)_[A-Za-z0-9]+|(?i:bearer) +[^\s"']+|(?i:basic) +[A-Za-z0-9+/=]{8,}`)
 
 // New returns a JSON logger. It removes the given secret values, anything
-// shaped like a credential, and URL query strings inside errors.
+// shaped like a credential, and what Err leaves out of errors.
 func New(w io.Writer, level slog.Leveler, secrets ...string) *slog.Logger {
 	var pairs []string
 	for _, s := range secrets {
@@ -52,7 +52,12 @@ func New(w io.Writer, level slog.Leveler, secrets ...string) *slog.Logger {
 	}))
 }
 
-// Err describes an error without the query string of any URL in it.
+// storagePath matches what comes after the kind of a storage in an upstream URL.
+// A name in braces is a pattern.
+var storagePath = regexp.MustCompile(`/(datasets|key-value-stores|request-queues)/[^{\s"][^\s"]*`)
+
+// Err describes an error without the query string of any URL in it, and without
+// storage IDs and record keys.
 func Err(err error) string {
 	if err == nil {
 		return ""
@@ -63,7 +68,7 @@ func Err(err error) string {
 			msg = strings.ReplaceAll(msg, ue.URL, before)
 		}
 	}
-	return msg
+	return storagePath.ReplaceAllString(msg, "/$1/[redacted]")
 }
 
 type recorder struct {
@@ -101,17 +106,34 @@ func SetAccount(ctx context.Context, id string) {
 	}
 }
 
-// Requests logs one line per request: path only, never the query or body.
+// Route is the pattern that a request matched, without the method. The path
+// itself can hold storage IDs and record keys, so it is never logged, not even
+// when no pattern matched.
+func Route(r *http.Request) string {
+	route := r.Pattern
+	if _, path, ok := strings.Cut(route, " "); ok {
+		route = path
+	}
+	if route == "" {
+		return "unmatched"
+	}
+	return route
+}
+
+// Requests logs one line per request: its route, never the path, query or body.
+// The routers in next set the pattern of the request that they get, so nothing
+// before them may replace it by a copy.
 func Requests(log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		var account string
 		rec := &recorder{ResponseWriter: w}
-		path, method := r.URL.Path, r.Method
+		method := r.Method
+		r = r.WithContext(context.WithValue(r.Context(), accountKey{}, &account))
 		defer func() {
-			log.Info("request", "method", method, "path", path, "status", rec.status,
+			log.Info("request", "method", method, "route", Route(r), "status", rec.status,
 				"bytes", rec.bytes, "ms", time.Since(start).Milliseconds(), "account", account)
 		}()
-		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), accountKey{}, &account)))
+		next.ServeHTTP(rec, r)
 	})
 }
