@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -77,16 +78,54 @@ func (b *Billing) StartLink(ctx context.Context, p Purpose, account string) (str
 		}
 		owner = &a.ID
 	}
+	return b.newState(ctx, scope, string(p), owner, nil)
+}
+
+// newState records the start of an OAuth flow and returns its HCB page.
+func (b *Billing) newState(ctx context.Context, scope, purpose string, account, session *string) (string, error) {
 	state, err := secret.Random(32)
 	if err != nil {
 		return "", err
 	}
-	_, err = b.Store.Pool.Exec(ctx, "INSERT INTO oauth_states (state_hash, purpose, account_id, expires_at) VALUES ($1, $2, $3, $4)",
-		hash(state), p, owner, time.Now().Add(linkTTL))
+	verifier, err := secret.Random(32)
 	if err != nil {
 		return "", err
 	}
-	return b.HCB.AuthorizeURL(scope, state), nil
+	sealed, err := b.Box.Seal(verifier, verifierContext(state))
+	if err != nil {
+		return "", err
+	}
+	_, err = b.Store.Pool.Exec(ctx, "INSERT INTO oauth_states (state_hash, purpose, account_id, session_id, verifier, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
+		hash(state), purpose, account, session, sealed, time.Now().Add(linkTTL))
+	if err != nil {
+		return "", err
+	}
+	return b.HCB.AuthorizeURL(scope, state, verifier), nil
+}
+
+func verifierContext(state string) string { return "oauth_states/" + hex.EncodeToString(hash(state)) }
+
+// exchange turns the code of a finished flow into tokens with all the scopes
+// that were asked for.
+func (b *Billing) exchange(ctx context.Context, scope, state, code string, sealed []byte) (*hcb.Token, error) {
+	var verifier string
+	if sealed != nil { // links from before PKCE have none
+		var err error
+		if verifier, err = b.Box.Open(sealed, verifierContext(state)); err != nil {
+			return nil, err
+		}
+	}
+	token, err := b.HCB.Exchange(ctx, code, verifier)
+	if err != nil {
+		return nil, err
+	}
+	granted := strings.Fields(token.Scopes)
+	for _, s := range strings.Fields(scope) {
+		if !slices.Contains(granted, s) {
+			return nil, ErrScopes
+		}
+	}
+	return token, nil
 }
 
 // FinishLink stores the connection that a person approved, and returns the
@@ -94,24 +133,20 @@ func (b *Billing) StartLink(ctx context.Context, p Purpose, account string) (str
 func (b *Billing) FinishLink(ctx context.Context, state, code string) ([]string, error) {
 	var p Purpose
 	var account *string
+	var verifier []byte
 	// Deleting the state makes it work once.
-	err := b.Store.Pool.QueryRow(ctx, "DELETE FROM oauth_states WHERE state_hash = $1 RETURNING CASE WHEN expires_at > now() THEN purpose ELSE '' END, account_id",
-		hash(state)).Scan(&p, &account)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && p == "") {
+	err := b.Store.Pool.QueryRow(ctx, "DELETE FROM oauth_states WHERE state_hash = $1 RETURNING CASE WHEN expires_at > now() THEN purpose ELSE '' END, account_id, verifier",
+		hash(state)).Scan(&p, &account, &verifier)
+	scope, known := scopes[p]
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !known) {
 		return nil, ErrBadState
 	}
 	if err != nil {
 		return nil, err
 	}
-	token, err := b.HCB.Exchange(ctx, code)
+	token, err := b.exchange(ctx, scope, state, code, verifier)
 	if err != nil {
 		return nil, err
-	}
-	granted := strings.Fields(token.Scopes)
-	for _, s := range strings.Fields(scopes[p]) {
-		if !slices.Contains(granted, s) {
-			return nil, ErrScopes
-		}
 	}
 	orgs, err := b.HCB.Organizations(ctx, token.Access)
 	if err != nil {
@@ -134,22 +169,14 @@ func (b *Billing) FinishLink(ctx context.Context, state, code string) ([]string,
 	}
 	err = b.Store.InTx(ctx, func(tx pgx.Tx) error {
 		// The new connection replaces older ones for the same use.
-		_, err := tx.Exec(ctx, `UPDATE hcb_connections c SET status = 'removed', access_token = '', refresh_token = '', updated_at = now()
-			WHERE purpose = $1 AND status <> 'removed' AND ($1 = 'service' OR EXISTS (
-				SELECT 1 FROM hcb_connection_orgs o WHERE o.connection_id = c.id AND o.org_id = $2))`, p, orgs[0].ID)
-		if err != nil {
+		if p == PurposeService {
+			if _, err := tx.Exec(ctx, "UPDATE hcb_connections SET "+removed+" WHERE purpose = 'service' AND status <> 'removed'"); err != nil {
+				return err
+			}
+		} else if err := release(ctx, tx, p, orgs[0].ID); err != nil {
 			return err
 		}
-		var id string
-		if err := tx.QueryRow(ctx, "SELECT gen_random_uuid()").Scan(&id); err != nil {
-			return err
-		}
-		access, refresh, err := b.seal(id, token)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO hcb_connections (id, purpose, access_token, refresh_token, access_expires_at, scopes)
-			VALUES ($1, $2, $3, $4, $5, $6)`, id, p, access, refresh, token.Expires, token.Scopes)
+		id, err := b.saveConnection(ctx, tx, p, token)
 		if err != nil {
 			return err
 		}
@@ -163,6 +190,37 @@ func (b *Billing) FinishLink(ctx context.Context, state, code string) ([]string,
 		names[i] = o.Name
 	}
 	return names, nil
+}
+
+const removed = "status = 'removed', access_token = '', refresh_token = '', updated_at = now()"
+
+// release takes an organization away from the connections that had it, and
+// removes those that are left without any use.
+func release(ctx context.Context, tx pgx.Tx, p Purpose, org string) error {
+	// One at a time for each organization, or two could both stay.
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('hcb org ' || $1, 0))", org); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `WITH gone AS (DELETE FROM hcb_connection_orgs o USING hcb_connections c
+			WHERE c.id = o.connection_id AND c.purpose = $1 AND c.status <> 'removed' AND o.org_id = $2 RETURNING o.connection_id)
+		UPDATE hcb_connections c SET `+removed+` WHERE id IN (SELECT connection_id FROM gone)
+			AND NOT EXISTS (SELECT 1 FROM hcb_connection_orgs o WHERE o.connection_id = c.id AND o.org_id <> $2)
+			AND NOT EXISTS (SELECT 1 FROM hcb_sessions s WHERE s.connection_id = c.id AND s.expires_at > now())`, p, org)
+	return err
+}
+
+func (b *Billing) saveConnection(ctx context.Context, tx pgx.Tx, p Purpose, token *hcb.Token) (string, error) {
+	var id string
+	if err := tx.QueryRow(ctx, "SELECT gen_random_uuid()").Scan(&id); err != nil {
+		return "", err
+	}
+	access, refresh, err := b.seal(id, token)
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO hcb_connections (id, purpose, access_token, refresh_token, access_expires_at, scopes)
+		VALUES ($1, $2, $3, $4, $5, $6)`, id, p, access, refresh, token.Expires, token.Scopes)
+	return id, err
 }
 
 func saveOrgs(ctx context.Context, tx pgx.Tx, connection string, orgs []hcb.Org) error {

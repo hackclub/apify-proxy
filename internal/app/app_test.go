@@ -30,6 +30,7 @@ type env struct {
 	store *store.Store
 	apify *fakeapify.Server
 	hcb   *fakehcb.Server
+	mcp   *fakeapify.MCP
 	cfg   *config.Config
 	srv   *httptest.Server
 	logs  *testlog.Buffer
@@ -39,12 +40,18 @@ type env struct {
 func newEnv(t *testing.T, vars ...string) *env {
 	t.Helper()
 	t.Parallel()
-	e := &env{t: t, store: testdb.New(t), apify: fakeapify.New(t), hcb: fakehcb.New(t), logs: &testlog.Buffer{}}
+	return newEnvMore(t, vars...)
+}
+
+// newEnvMore starts another service in the same test.
+func newEnvMore(t *testing.T, vars ...string) *env {
+	t.Helper()
+	e := &env{t: t, store: testdb.New(t), apify: fakeapify.New(t), hcb: fakehcb.New(t), mcp: fakeapify.NewMCP(t), logs: &testlog.Buffer{}}
 	settings := map[string]string{
 		"DATABASE_URL": "postgres://unused.example.com/x", "PUBLIC_URL": "https://proxy.example.com", "APIFY_TOKEN": fakeapify.Token,
-		"APIFY_BASE_URL": e.apify.URL, "HCB_BASE_URL": e.hcb.URL, "HCB_CLIENT_ID": fakehcb.ClientID, "HCB_CLIENT_SECRET": fakehcb.ClientSecret,
+		"APIFY_BASE_URL": e.apify.URL, "APIFY_MCP_URL": e.mcp.URL, "HCB_BASE_URL": e.hcb.URL, "HCB_CLIENT_ID": fakehcb.ClientID, "HCB_CLIENT_SECRET": fakehcb.ClientSecret,
 		"HCB_PARENT_ORG_ID": "parent-example", "TOKEN_ENCRYPTION_KEY": strings.Repeat("07", 32), "ADMIN_USERNAME": "operator", "ADMIN_PASSWORD": password,
-		"BILLING_ENABLED": "true", "WORKER_INTERVAL": "20ms", "RUN_RECONCILE_INTERVAL": "30ms", "SETTLE_DELAYS": "10ms,20ms,40ms", "BILLING_INTERVAL": "20ms",
+		"WORKER_INTERVAL": "20ms", "RUN_RECONCILE_INTERVAL": "30ms", "SETTLE_DELAYS": "10ms,20ms,40ms", "BILLING_INTERVAL": "20ms",
 	}
 	for i := 0; i+1 < len(vars); i += 2 {
 		settings[vars[i]] = vars[i+1]
@@ -161,8 +168,13 @@ func items(v map[string]any) []map[string]any {
 // account creates an account with a key, through the admin API.
 func (e *env) account(name, org string) (id, key string) {
 	e.t.Helper()
-	a := e.admin(201, "POST", "/accounts", fmt.Sprintf(`{"name":%q,"hcb_org_id":%q,"spend_limit_usd":"20"}`, name, org))
+	a := e.admin(201, "POST", "/accounts", fmt.Sprintf(`{"name":%q,"spend_limit_usd":"20"}`, name))
 	id = str(a["id"])
+	// Accounts from before the sign-in with HCB have an organization that
+	// nobody connected.
+	if _, err := e.store.Pool.Exec(e.t.Context(), "UPDATE accounts SET hcb_org_id = $2 WHERE id = $1", id, org); err != nil {
+		e.t.Fatal(err)
+	}
 	return id, str(e.admin(201, "POST", "/accounts/"+id+"/keys", `{"name":"laptop"}`)["key"])
 }
 

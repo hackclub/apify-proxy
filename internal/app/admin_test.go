@@ -65,9 +65,12 @@ func TestAccountLifecycle(t *testing.T) {
 		`{"name":"B","cache_ttl_seconds":-1}`, `{"name":"B","typo":1}`, `{"name":`, `[]`, `{"name":"B"}{"name":"C"}`} {
 		e.admin(400, "POST", "/accounts", bad)
 	}
-	got := e.admin(200, "PUT", "/accounts/"+id, `{"name":"Alpha Two","hcb_org_id":"child-two","spend_limit_usd":"12.5","run_max_usd":"1.5","cache_ttl_seconds":60}`)
+	got := e.admin(200, "PUT", "/accounts/"+id, `{"name":"Alpha Two","spend_limit_usd":"12.5","run_max_usd":"1.5","cache_ttl_seconds":60}`)
 	if got["name"] != "Alpha Two" || got["spend_limit_usd"] != "12.5" || got["run_max_usd"] != "1.5" || got["cache_ttl_seconds"] != 60.0 {
 		t.Errorf("%v", got)
+	}
+	if got["hcb_org_id"] != "child-one" {
+		t.Errorf("an update without an organization changed it: %v", got)
 	}
 	e.admin(404, "PUT", "/accounts/00000000-0000-0000-0000-000000000000", `{"name":"B"}`)
 	e.admin(404, "GET", "/accounts/not-an-id", "")

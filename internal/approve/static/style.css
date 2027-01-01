@@ -1,0 +1,32 @@
+:root { color-scheme: light dark; --line: light-dark(#ddd, #3a3a3a); --soft: light-dark(#f5f5f5, #1e1e1e); --blue: light-dark(#1f6fb8, #6db3f2); --green: #1e7e34; --bad: light-dark(#b3261e, #ff8a80);
+  --ok-bg: light-dark(#f3f8f5, #142c1b); --ok-line: light-dark(#a1caad, #285a37); --ok: light-dark(#285a37, #b9d8c2);
+  --bad-bg: light-dark(#fbf2f4, #3b1017); --bad-line: light-dark(#eab4bc, #8b2535);
+  --money: light-dark(#0b5d4f, #8fd6c3); --money-ink: light-dark(#08382f, #d8f3ea); --money-bg: light-dark(#eef6f3, #0f2620); --money-line: light-dark(#0b5d4f, #3f8a76);
+  --readout: light-dark(#0b5d4f, #081a15); --readout-ink: light-dark(#d8f3ea, #8fd6c3); --field: light-dark(#fff, #081a15); }
+:root[data-theme="light"] { color-scheme: light; } :root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: Canvas; color: CanvasText; overflow-wrap: anywhere; }
+main { max-width: 38rem; margin: 0 auto; padding: 1.5rem 1rem 2rem; }
+[data-host="mcp"] main { padding-top: 1rem; }
+h1 { font-size: 1.25rem; margin: 0 0 .3rem; } h2 { font-size: 1rem; margin: 1.5rem 0 .2rem; } p { margin: .4rem 0; } a { color: var(--blue); }
+.dim { color: color-mix(in srgb, CanvasText 68%, Canvas); }
+blockquote { margin: .8rem 0; padding: .6rem .9rem; border-left: 3px solid var(--line); background: var(--soft); }
+.fields { display: flex; flex-wrap: wrap; gap: .8rem; align-items: end; margin: .8rem 0; }
+label { display: grid; gap: .2rem; font-size: .87rem; } .wide { flex: 1 1 12rem; }
+input, select, button { font: inherit; padding: .4rem .6rem; border: 1px solid color-mix(in srgb, CanvasText 45%, Canvas); border-radius: 4px; background: Canvas; color: inherit; max-width: 100%; }
+button, a.button { display: inline-block; cursor: pointer; } button:disabled { opacity: .6; cursor: default; }
+.go, a.button { background: var(--green); border: 1px solid transparent; border-radius: 4px; color: #fff; padding: .4rem .8rem; text-decoration: none; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.presets { display: flex; gap: .4rem; }
+.hcb-connect-card { text-align: center; padding: 1.5rem; margin: 1rem 0; border: 1px solid var(--line); border-radius: 6px; } .hcb-connect-card > strong { font-size: 1.1rem; }
+.banner { padding: .6rem .9rem; margin: .8rem 0; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); } .banner.ok { background: var(--ok-bg); border-color: var(--ok-line); color: var(--ok); } .banner.bad { background: var(--bad-bg); border-color: var(--bad-line); }
+.steps { text-align: left; padding-left: 1.3rem; } .steps li { margin: .6rem 0; }
+.code, .secret { font-family: ui-monospace, Menlo, monospace; font-weight: 700; user-select: all; } .code { font-size: 1.2rem; letter-spacing: .1ch; } .secret { display: block; padding: .6rem .8rem; margin: .5rem 0; background: var(--soft); border: 1px solid var(--line); font-weight: 400; }
+.empty { text-align: center; padding: 1.5rem; }
+.money { margin: 1rem 0; border: 1px solid var(--money-line); border-left-width: 6px; background: var(--money-bg); color: var(--money-ink); font-variant-numeric: tabular-nums; clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%); }
+.money > header { display: flex; gap: .75rem; align-items: baseline; padding: .5rem 1.9rem .5rem 1rem; background: var(--money); color: var(--money-bg); font-size: .75rem; font-weight: 700; letter-spacing: .12ch; text-transform: uppercase; } .money > header span:last-child { margin-left: auto; font-weight: 400; text-transform: none; letter-spacing: 0; }
+.money-body { padding: 1rem; } .payer { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; margin-bottom: .9rem; } .payer select { max-width: min(100%, 18rem); background: var(--field); border: 1px solid var(--money-line); border-radius: 0; padding: .2rem .4rem; }
+.readout { display: inline-block; min-width: 9ch; padding: .22rem .6rem; margin-right: .6rem; text-align: right; font-family: ui-monospace, Menlo, monospace; font-weight: 700; color: var(--readout-ink); background: var(--readout); }
+.money > footer { display: flex; flex-wrap: wrap; gap: .8rem; justify-content: flex-end; align-items: center; padding: .7rem 1rem; border-top: 1px solid var(--money-line); } .money > footer .go { background: #0b5d4f; border-radius: 0; }
+.end { display: flex; flex-wrap: wrap; gap: .7rem; align-items: center; margin-top: 1rem; }
+#error { color: var(--bad); } #error:empty { display: none; }

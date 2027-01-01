@@ -27,6 +27,14 @@ type Config struct {
 
 	ApifyToken   string
 	ApifyBaseURL string
+	// ApifyMCPURL is Apify's own MCP server.
+	ApifyMCPURL string
+	// MCPAllowedOrigins are the web origins, besides PublicURL, whose pages may
+	// call the MCP server.
+	MCPAllowedOrigins []string
+	// TokenRequestsEnabled lets agents ask for limited tokens, which managers
+	// of HCB organizations approve.
+	TokenRequestsEnabled bool
 
 	HCBBaseURL      string
 	HCBClientID     string
@@ -64,10 +72,14 @@ func Load(getenv func(string) string) (*Config, error) {
 		DatabaseURL: l.required("DATABASE_URL"),
 		PublicURL:   l.url("PUBLIC_URL", ""),
 
-		MigrateOnStart: l.boolean("MIGRATE_ON_START"),
+		MigrateOnStart: l.boolean("MIGRATE_ON_START", false),
 
 		ApifyToken:   l.required("APIFY_TOKEN"),
 		ApifyBaseURL: l.url("APIFY_BASE_URL", "https://api.apify.com"),
+		ApifyMCPURL:  l.url("APIFY_MCP_URL", "https://mcp.apify.com"),
+
+		MCPAllowedOrigins:    l.origins("MCP_ALLOWED_ORIGINS"),
+		TokenRequestsEnabled: l.boolean("TOKEN_REQUESTS_ENABLED", true),
 
 		HCBBaseURL:      l.url("HCB_BASE_URL", "https://hcb.hackclub.com"),
 		HCBClientID:     l.get("HCB_CLIENT_ID"),
@@ -85,11 +97,11 @@ func Load(getenv func(string) string) (*Config, error) {
 
 		DefaultRunMaxMicros:       l.usd("DEFAULT_RUN_MAX_USD", 5*money.MicrosPerUSD),
 		DefaultSpendLimitMicros:   l.usd("DEFAULT_SPEND_LIMIT_USD", 50*money.MicrosPerUSD),
-		AllowFullPermissionActors: l.boolean("ALLOW_FULL_PERMISSION_ACTORS"),
+		AllowFullPermissionActors: l.boolean("ALLOW_FULL_PERMISSION_ACTORS", false),
 		SettleDelays:              l.delays("SETTLE_DELAYS", "10s,1h,24h"),
 		RunReconcileInterval:      l.duration("RUN_RECONCILE_INTERVAL", 15*time.Minute, 10*time.Millisecond),
 
-		BillingEnabled:  l.boolean("BILLING_ENABLED"),
+		BillingEnabled:  l.boolean("BILLING_ENABLED", true),
 		BillingMinCents: l.integer("BILLING_MIN_CENTS", 100, 1, 100_000_000),
 		BillingInterval: l.duration("BILLING_INTERVAL", 24*time.Hour, 10*time.Millisecond),
 		ReconcileWindow: l.duration("BILLING_RECONCILE_WINDOW", 2*time.Hour, 10*time.Millisecond),
@@ -109,7 +121,7 @@ func Load(getenv func(string) string) (*Config, error) {
 	if c.BillingEnabled {
 		for _, k := range []string{"HCB_CLIENT_ID", "HCB_CLIENT_SECRET", "HCB_PARENT_ORG_ID"} {
 			if l.get(k) == "" {
-				l.fail(k, "is required when BILLING_ENABLED is true")
+				l.fail(k, "is required because billing is on; set BILLING_ENABLED=false to run without billing")
 			}
 		}
 	}
@@ -178,16 +190,33 @@ func (l *loader) integer(key string, fallback, low, high int64) int64 {
 	return n
 }
 
-func (l *loader) boolean(key string) bool {
+func (l *loader) boolean(key string, fallback bool) bool {
 	v := l.get(key)
 	if v == "" {
-		return false
+		return fallback
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
 		l.fail(key, "must be true or false")
 	}
 	return b
+}
+
+// origins reads web origins such as https://app.example.com.
+func (l *loader) origins(key string) []string {
+	var out []string
+	for v := range strings.SplitSeq(l.get(key), ",") {
+		if v = strings.TrimSpace(v); v == "" {
+			continue
+		}
+		u, err := url.Parse(v)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.Scheme+"://"+u.Host != v {
+			l.fail(key, "must be origins such as https://app.example.com, separated by commas")
+			return nil
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 func (l *loader) duration(key string, fallback, low time.Duration) time.Duration {

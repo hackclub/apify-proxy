@@ -25,6 +25,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/store"
 	"github.com/hackclub/apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/tokens"
 )
 
 //go:embed static
@@ -36,6 +37,8 @@ type Options struct {
 	Client                  *apify.Client
 	Runs                    *runs.Service
 	Billing                 *billing.Billing
+	Tokens                  *tokens.Service
+	PublicURL               string
 	Log                     *slog.Logger
 	Username, Password      string
 	DefaultSpendLimitMicros int64
@@ -43,6 +46,12 @@ type Options struct {
 }
 
 type server struct{ Options }
+
+// withCookie is an answer that also sets a cookie.
+type withCookie struct {
+	body   any
+	cookie *http.Cookie
+}
 
 // object is a JSON object.
 type object = map[string]any
@@ -93,6 +102,13 @@ func New(o Options) http.Handler {
 	route("POST /accounts/{id}/link", 200, func(r *http.Request) (any, error) {
 		return s.link(r, billing.PurposeTransfer, r.PathValue("id"))
 	})
+	route("GET /hcb", 200, s.hcbStatus)
+	route("POST /hcb/sign-in", 200, s.hcbSignIn)
+	route("DELETE /hcb/session", 200, s.hcbSignOut)
+	route("GET /hcb/organizations", 200, s.hcbOrganizations)
+	route("POST /hcb/organizations", 200, s.hcbConnect)
+	route("GET /tokens", 200, s.listTokens)
+	route("POST /tokens", 201, s.createToken)
 	route("GET /connections", 200, s.connections)
 	route("POST /connections/link", 200, func(r *http.Request) (any, error) {
 		var in struct {
@@ -204,6 +220,10 @@ func (s *server) protect(next http.Handler) http.Handler {
 func (s *server) answer(w http.ResponseWriter, r *http.Request, status int, f func(*http.Request) (any, error)) {
 	out, err := f(r)
 	if err == nil {
+		if c, ok := out.(withCookie); ok {
+			http.SetCookie(w, c.cookie)
+			out = c.body
+		}
 		writeJSON(w, status, out)
 		return
 	}
@@ -211,6 +231,10 @@ func (s *server) answer(w http.ResponseWriter, r *http.Request, status int, f fu
 	message := "Something went wrong. See the logs."
 	if p, ok := errors.AsType[*problem](err); ok {
 		status, message = p.status, p.message
+	} else if words, ok := tokens.Explain(err); ok && !errors.Is(err, store.ErrNotFound) {
+		if status, message = http.StatusBadRequest, words; errors.Is(err, billing.ErrSignedOut) || errors.Is(err, billing.ErrNotConfigured) {
+			status = http.StatusConflict
+		}
 	} else if he, ok := errors.AsType[*hcb.Error](err); ok {
 		status, message = http.StatusBadGateway, he.Error()
 	} else {

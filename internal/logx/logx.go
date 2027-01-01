@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-var secretPatterns = regexp.MustCompile(`apx_[A-Za-z0-9_-]+|apify_(?:api|proxy)_[A-Za-z0-9]+|(?i:bearer) +[^\s"']+|(?i:basic) +[A-Za-z0-9+/=]{8,}`)
+var secretPatterns = regexp.MustCompile(`apxc?_[A-Za-z0-9_-]+|apify_(?:api|proxy)_[A-Za-z0-9]+|(?i:bearer) +[^\s"']+|(?i:basic) +[A-Za-z0-9+/=]{8,}`)
 
 // New returns a JSON logger. It removes the given secret values, anything
 // shaped like a credential, and URL query strings inside errors.

@@ -2,10 +2,15 @@
 package fakehcb
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +26,20 @@ const (
 )
 
 // Org is an organization.
-type Org struct{ ID, Slug, Name string }
+type Org struct {
+	ID, Slug, Name string
+	// Parent is the ID of the organization above it.
+	Parent             string
+	Frozen, Playground bool
+	BalanceCents       int64
+}
+
+// Roles of a user in an organization.
+const (
+	Manager = "manager"
+	Member  = "member"
+	Reader  = "reader"
+)
 
 // Transfer is money moved between two organizations.
 type Transfer struct {
@@ -34,6 +52,8 @@ type token struct {
 	user    string
 	scopes  []string
 	expires time.Time
+	// challenge is the PKCE challenge that a code belongs to.
+	challenge string
 }
 
 // Server is the fake.
@@ -43,6 +63,7 @@ type Server struct {
 	n         int
 	orgs      []Org
 	members   map[string][]string // user to organization IDs
+	roles     map[string]string   // user and organization ID to role, manager by default
 	codes     map[string]token
 	access    map[string]token
 	refresh   map[string]token
@@ -57,17 +78,20 @@ type Server struct {
 	AfterTransfer func(w http.ResponseWriter) bool
 	// Status is the status of new transfers, completed by default.
 	Status string
+	// User is who sits at the browser that opens the page for approval.
+	User string
 }
 
 // New starts a fake with a parent and two child organizations. The user
 // "owner" belongs to both children, "parent" to the parent, "service" to all.
 func New(t testing.TB) *Server {
 	s := &Server{
-		orgs: []Org{{"org_parent", "parent-example", "Parent Example"}, {"org_child1", "child-one", "Child One"}, {"org_child2", "child-two", "Child Two"}},
+		orgs: []Org{{ID: "org_parent", Slug: "parent-example", Name: "Parent Example", BalanceCents: 1_000_000}, {ID: "org_child1", Slug: "child-one", Name: "Child One", BalanceCents: 50_000},
+			{ID: "org_child2", Slug: "child-two", Name: "Child Two", BalanceCents: 300}},
 		members: map[string][]string{
 			"owner": {"org_child1", "org_child2"}, "parent": {"org_parent"}, "service": {"org_parent", "org_child1", "org_child2"}, "nobody": {},
 		},
-		codes: map[string]token{}, access: map[string]token{}, refresh: map[string]token{},
+		roles: map[string]string{}, User: "owner", codes: map[string]token{}, access: map[string]token{}, refresh: map[string]token{},
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.Close)
@@ -93,6 +117,56 @@ func (s *Server) Approve(user, scopes string) string {
 	code := s.id("code")
 	s.codes[code] = token{user: user, scopes: strings.Fields(scopes)}
 	return code
+}
+
+// AddOrg adds an organization, and a user with a role in it.
+func (s *Server) AddOrg(o Org, user, role string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.orgs = append(s.orgs, o)
+	s.members[user] = append(s.members[user], o.ID)
+	s.roles[user+" "+o.ID] = role
+}
+
+// SetRole changes the role of a user.
+func (s *Server) SetRole(user, org, role string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.roles[user+" "+org] = role
+}
+
+func (s *Server) role(user, org string) string {
+	if r := s.roles[user+" "+org]; r != "" {
+		return r
+	}
+	return Manager
+}
+
+// Authorize imitates a user who approves at the page of an authorize URL. It
+// returns the address that HCB sends the browser to.
+func (s *Server) Authorize(raw, user string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	code := s.id("code")
+	s.codes[code] = token{user: user, scopes: strings.Fields(q.Get("scope")), challenge: q.Get("code_challenge")}
+	return q.Get("redirect_uri") + "?" + url.Values{"code": {code}, "state": {q.Get("state")}}.Encode()
+}
+
+// authorizePage is where a browser lands.
+func (s *Server) authorizePage(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	user := s.User
+	s.mu.Unlock()
+	q := r.URL.Query()
+	deny := q.Get("redirect_uri") + "?" + url.Values{"error": {"access_denied"}, "state": {q.Get("state")}}.Encode()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><title>HCB example</title><link rel="icon" href="data:,"><h1>Authorize the app?</h1><a id="authorize" href="%s">Authorize</a> <a id="deny" href="%s">Deny</a></html>`,
+		html.EscapeString(s.Authorize(r.URL.String(), user)), html.EscapeString(deny))
 }
 
 // ExpireAccess makes every access token invalid before its announced time.
@@ -171,6 +245,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if intercept != nil && intercept(w, r) {
 		return
 	}
+	if r.URL.Path == "/api/v4/oauth/authorize" {
+		s.authorizePage(w, r)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r.URL.Path == "/api/v4/oauth/token" {
@@ -195,7 +273,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		if need("organizations:read") {
 			out := []any{}
 			for _, id := range s.members[t.user] {
-				out = append(out, s.describe(id))
+				out = append(out, s.membership(t.user, id, strings.Split(r.URL.Query().Get("expand"), ",")))
 			}
 			reply(w, 200, out)
 		}
@@ -231,6 +309,33 @@ func (s *Server) describe(id string) map[string]any {
 	return nil
 }
 
+// membership describes an organization to one of its people.
+func (s *Server) membership(user, id string, expand []string) map[string]any {
+	m := map[string]any{}
+	maps.Copy(m, s.describe(id))
+	for _, o := range s.orgs {
+		if o.ID != id {
+			continue
+		}
+		m["parent_id"], m["financially_frozen"], m["playground_mode"] = nil, o.Frozen, o.Playground
+		if o.Parent != "" {
+			m["parent_id"] = o.Parent
+		}
+		if slices.Contains(expand, "balance_cents") {
+			m["balance_cents"] = o.BalanceCents
+		}
+	}
+	if slices.Contains(expand, "users") {
+		users := []any{map[string]any{"id": "usr_other", "name": "Someone Else", "admin": false, "role": Manager}}
+		if r := s.role(user, id); r != "" {
+			// Only the token's own user has a birthday, here an empty one.
+			users = append(users, map[string]any{"id": "usr_" + user, "name": user, "admin": false, "role": r, "birthday": nil})
+		}
+		m["users"] = users
+	}
+	return m
+}
+
 func (s *Server) oauth(w http.ResponseWriter, r *http.Request) {
 	if r.FormValue("client_id") != ClientID || r.FormValue("client_secret") != ClientSecret {
 		reply(w, 401, map[string]string{"error": "invalid_client"})
@@ -241,11 +346,13 @@ func (s *Server) oauth(w http.ResponseWriter, r *http.Request) {
 		from, key = s.refresh, r.FormValue("refresh_token")
 	}
 	t, ok := from[key]
-	if !ok {
+	sum := sha256.Sum256([]byte(r.FormValue("code_verifier")))
+	if !ok || (t.challenge != "" && t.challenge != base64.RawURLEncoding.EncodeToString(sum[:])) {
 		reply(w, 400, map[string]string{"error": "invalid_grant"})
 		return
 	}
 	delete(from, key)
+	t.challenge = ""
 	if r.FormValue("grant_type") == "refresh_token" {
 		s.refreshes++
 	}
@@ -270,7 +377,7 @@ func (s *Server) transfer(w http.ResponseWriter, r *http.Request, user, from str
 		Fail(w, 404, "resource_not_found")
 		return
 	}
-	if !slices.Contains(s.members[user], src["id"].(string)) {
+	if !slices.Contains(s.members[user], src["id"].(string)) || s.role(user, src["id"].(string)) != Manager {
 		Fail(w, 403, "not_authorized")
 		return
 	}

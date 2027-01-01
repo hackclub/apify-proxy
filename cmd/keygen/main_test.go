@@ -47,6 +47,17 @@ func TestKeygen(t *testing.T) {
 		t.Error("no arguments accepted")
 	}
 	out.Reset()
+	if err := run([]string{"-account", "Example Robotics", "-name", "demo", "-max-usd", "10", "-run-max-usd", "2.5", "-expires-in-hours", "24"}, env, &out, &info); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := s.APIKeys(t.Context(), a.ID)
+	if err != nil || len(keys) != 2 || *keys[0].MaxSpendMicros != 10_000_000 || *keys[0].RunMaxMicros != 2_500_000 || keys[0].ExpiresAt == nil || keys[1].MaxSpendMicros != nil {
+		t.Errorf("%+v %v", keys, err)
+	}
+	if err := run([]string{"-account", "Example Robotics", "-name", "demo", "-max-usd", "ten"}, env, &out, &info); err == nil {
+		t.Error("nonsense limit accepted")
+	}
+	out.Reset()
 	if err := run([]string{"-encryption-key"}, env, &out, &info); err != nil {
 		t.Fatal(err)
 	}

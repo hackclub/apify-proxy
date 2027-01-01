@@ -4,6 +4,8 @@ package hcb
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,16 +99,23 @@ type Transaction struct {
 	Transfer *Transfer `json:"transfer"`
 }
 
-// AuthorizeURL is where a person approves the connection.
-func (c *Client) AuthorizeURL(scopes, state string) string {
-	q := url.Values{"client_id": {c.ClientID}, "redirect_uri": {c.RedirectURL}, "response_type": {"code"}, "scope": {scopes}, "state": {state}}
+// AuthorizeURL is where a person approves the connection. Only whoever has the
+// verifier can use the code that comes back (PKCE).
+func (c *Client) AuthorizeURL(scopes, state, verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	q := url.Values{"client_id": {c.ClientID}, "redirect_uri": {c.RedirectURL}, "response_type": {"code"}, "scope": {scopes}, "state": {state},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"}}
 	// Spaces as %20 are read the same way everywhere.
 	return c.Base + "/api/v4/oauth/authorize?" + strings.ReplaceAll(q.Encode(), "+", "%20")
 }
 
 // Exchange turns an authorization code into tokens.
-func (c *Client) Exchange(ctx context.Context, code string) (*Token, error) {
-	return c.token(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {c.RedirectURL}})
+func (c *Client) Exchange(ctx context.Context, code, verifier string) (*Token, error) {
+	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {c.RedirectURL}}
+	if verifier != "" {
+		form.Set("code_verifier", verifier)
+	}
+	return c.token(ctx, form)
 }
 
 // Refresh replaces a token pair. The old refresh token stops working.

@@ -18,10 +18,10 @@ func TestLoggerRedactsSecrets(t *testing.T) {
 	urlErr := &url.Error{Op: "Get", URL: "https://api.example.com/v2/x?token=abc123&input=private", Err: errors.New("boom")}
 	log.With("outer", "upstream-secret-value").Error("failed for upstream-secret-value",
 		"err", fmt.Errorf("wrapped: %w", urlErr),
-		"key", "apx_abcdefghijklmnop", "header", "Bearer zzzzzzzz",
+		"key", "apx_abcdefghijklmnop", "claim", "apxc_qrstuvwxyz", "header", "Bearer zzzzzzzz",
 		slog.Group("g", "inner", "apify_api_Example123"))
 	out := buf.String()
-	for _, bad := range []string{"upstream-secret-value", "abc123", "private", "apx_abcdefghijklmnop", "zzzzzzzz", "apify_api_Example123"} {
+	for _, bad := range []string{"upstream-secret-value", "abc123", "private", "apx_abcdefghijklmnop", "qrstuvwxyz", "zzzzzzzz", "apify_api_Example123"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("log contains %q: %s", bad, out)
 		}

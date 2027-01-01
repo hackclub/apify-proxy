@@ -2,6 +2,7 @@
 // key for TOKEN_ENCRYPTION_KEY.
 //
 //	keygen -account "Example Robotics" -name laptop
+//	keygen -account "Example Robotics" -name demo -max-usd 10 -expires-in-hours 24
 //	keygen -encryption-key
 package main
 
@@ -9,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/tokens"
 )
 
 func main() {
@@ -33,6 +36,9 @@ func run(args []string, getenv func(string) string, out, info io.Writer) error {
 	flags.SetOutput(info)
 	account := flags.String("account", "", "name of an existing account")
 	name := flags.String("name", "", "label of the new key")
+	maxUSD := flags.String("max-usd", "", "the most that all runs of the key may cost together")
+	runMaxUSD := flags.String("run-max-usd", "", "the most that one run of the key may cost")
+	hours := flags.String("expires-in-hours", "", "how long the key works")
 	encryption := flags.Bool("encryption-key", false, "print a random TOKEN_ENCRYPTION_KEY instead")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -67,7 +73,11 @@ func run(args []string, getenv func(string) string, out, info io.Writer) error {
 		if a.Name != *account {
 			continue
 		}
-		_, plain, err := s.CreateAPIKey(ctx, a.ID, *name, nil)
+		n, err := tokens.Ask{Name: *name, Max: json.Number(*maxUSD), RunMax: json.Number(*runMaxUSD), Hours: json.Number(*hours)}.Key(a.ID)
+		if err != nil {
+			return err
+		}
+		_, plain, err := store.IssueKey(ctx, s.Pool, n)
 		if err != nil {
 			return err
 		}

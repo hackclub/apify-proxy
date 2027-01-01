@@ -17,3 +17,8 @@ button { cursor: pointer; } button:hover { border-color: var(--accent); } button
 .stats { display: flex; flex-wrap: wrap; gap: .5rem 2.5rem; margin: 1rem 0; } .stats b { display: block; font-size: 1.3rem; font-variant-numeric: tabular-nums; }
 #message:not(:empty) { margin: 1rem auto 0; max-width: 72rem; padding: .6rem 1rem; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); overflow-wrap: anywhere; }
 .secret { font-family: ui-monospace, monospace; user-select: all; }
+.hcb-connect-card { text-align: center; padding: 1.5rem; max-width: 30rem; margin: 1.5rem auto; border: 1px solid var(--line); border-radius: 6px; } .hcb-connect-card > strong { font-size: 1.1rem; }
+button.green { background: #1e7e34; border-color: transparent; color: #fff; }
+.picker { display: block; max-width: 34rem; margin: 1.5rem 0; padding: 1rem 1.2rem; border: 1px solid var(--line); border-radius: 6px; } .picker h3 { margin: 0; } .picker .row { justify-content: flex-end; margin-top: .8rem; }
+.org-list { max-height: 20rem; overflow-y: auto; } .org-picker-row { display: flex; align-items: center; gap: .5rem; padding: .5rem 0; border-bottom: 1px solid var(--line); font-size: 1rem; cursor: pointer; } .org-picker-row:has(:disabled) { cursor: default; opacity: .7; } .org-name { font-weight: 500; margin-right: auto; }
+.banner { padding: .6rem 1rem; border: 1px solid var(--line); border-radius: 4px; } .bad-banner { border-color: var(--bad); }

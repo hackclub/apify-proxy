@@ -16,15 +16,18 @@ import (
 
 	"github.com/hackclub/apify-proxy/internal/admin"
 	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/approve"
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/config"
 	"github.com/hackclub/apify-proxy/internal/grace"
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/logx"
+	"github.com/hackclub/apify-proxy/internal/mcp"
 	"github.com/hackclub/apify-proxy/internal/proxy"
 	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/secret"
 	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/tokens"
 )
 
 // App is the whole service except its listener.
@@ -35,6 +38,7 @@ type App struct {
 	grace   *grace.Group
 	runs    *runs.Service
 	billing *billing.Billing
+	tokens  *tokens.Service
 	handler http.Handler
 }
 
@@ -59,6 +63,8 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 			RedirectURL: cfg.PublicURL + "/oauth/hcb/callback", HTTP: &http.Client{Timeout: 30 * time.Second}},
 		MinCents: cfg.BillingMinCents, Interval: cfg.BillingInterval, Window: cfg.ReconcileWindow, Grace: a.grace,
 	}
+	a.tokens = &tokens.Service{Store: s, Billing: a.billing, Log: log, Enabled: cfg.TokenRequestsEnabled,
+		SpendLimitMicros: cfg.DefaultSpendLimitMicros, RunMaxMicros: cfg.DefaultRunMaxMicros}
 	api := proxy.New(proxy.Options{
 		Store: s, Client: client, Log: log, Runs: a.runs, CacheTTL: cfg.CacheDefaultTTL, MaxBodyBytes: cfg.MaxBodyBytes,
 		SyncTimeout: cfg.SyncTimeout, AllowFullPermissionActors: cfg.AllowFullPermissionActors,
@@ -66,14 +72,19 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 	mux := http.NewServeMux()
 	mux.Handle("/v2/", api)
 	mux.Handle("/admin/", admin.New(admin.Options{
-		Store: s, Client: client, Runs: a.runs, Billing: a.billing, Log: log, Username: cfg.AdminUsername, Password: cfg.AdminPassword,
+		Store: s, Client: client, Runs: a.runs, Billing: a.billing, Tokens: a.tokens, PublicURL: cfg.PublicURL, Log: log, Username: cfg.AdminUsername, Password: cfg.AdminPassword,
 		DefaultSpendLimitMicros: cfg.DefaultSpendLimitMicros, DefaultRunMaxMicros: cfg.DefaultRunMaxMicros,
+	}))
+	mux.Handle("/approve/", approve.New(approve.Options{Tokens: a.tokens, PublicURL: cfg.PublicURL, Log: log}))
+	mux.Handle("/mcp", mcp.New(mcp.Options{
+		Store: s, Tokens: a.tokens, Runs: a.runs, API: api, PublicURL: cfg.PublicURL, Origins: cfg.MCPAllowedOrigins, Log: log,
+		Apify: &mcp.Upstream{Base: cfg.ApifyMCPURL, HTTP: &http.Client{Timeout: time.Minute}},
 	}))
 	mux.HandleFunc("GET /oauth/hcb/callback", a.callback)
 	mux.HandleFunc("GET /health", a.health)
 	mux.HandleFunc("GET /healthz", a.health)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintln(w, "This is an Apify proxy. Use it as the base URL of an Apify client.")
+		_, _ = fmt.Fprintln(w, "This is an Apify proxy. Use it as the base URL of an Apify client, or connect an agent to the MCP server at /mcp.")
 	})
 	a.handler = logx.Requests(log, mux)
 	return a, nil
@@ -116,6 +127,16 @@ func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, "<!doctype html><html lang=\"en\"><title>%s</title><h1>%[1]s</h1><p>%s</p></html>", html.EscapeString(title), html.EscapeString(text))
 	}
 	q := r.URL.Query()
+	s, err := a.billing.StateSession(r.Context(), q.Get("state"))
+	if err != nil {
+		a.log.Error("HCB sign-in failed", "err", err)
+		page(http.StatusServiceUnavailable, "Not connected", "Something went wrong. Try again in a minute.")
+		return
+	}
+	if s != nil {
+		a.finishSession(w, r, s)
+		return
+	}
 	if q.Get("code") == "" || q.Get("state") == "" {
 		page(http.StatusBadRequest, "Not connected", "HCB did not approve the connection. Ask for a new link to try again.")
 		return
@@ -130,6 +151,39 @@ func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 		a.log.Error("HCB connection failed", "err", err)
 		page(http.StatusBadGateway, "Not connected", "HCB could not be reached. Ask for a new link and try again.")
 	}
+}
+
+// finishSession ends a sign-in that began on the admin site or on the page of
+// a token request, and sends the browser back there.
+func (a *App) finishSession(w http.ResponseWriter, r *http.Request, s *billing.Session) {
+	q := r.URL.Query()
+	outcome := "connected"
+	if q.Get("code") == "" {
+		outcome = "denied"
+	} else {
+		// Only the browser that began has the cookie.
+		var secret string
+		if c, err := r.Cookie(approve.CookieName(a.cfg.PublicURL, s.RequestID)); err == nil {
+			secret = c.Value
+		}
+		fresh, _, err := a.billing.FinishSession(r.Context(), q.Get("state"), q.Get("code"), secret)
+		switch {
+		case err == nil:
+			http.SetCookie(w, approve.Cookie(a.cfg.PublicURL, s.RequestID, fresh))
+		case errors.Is(err, billing.ErrBadState):
+			outcome = "expired"
+		case errors.Is(err, billing.ErrScopes):
+			outcome = "denied"
+		default:
+			a.log.Error("HCB sign-in failed", "err", err)
+			outcome = "failed"
+		}
+	}
+	back := "/admin/"
+	if s.RequestID != "" {
+		back = "/approve/" + s.RequestID
+	}
+	http.Redirect(w, r, back+"?hcb="+outcome, http.StatusSeeOther)
 }
 
 // billingTick is the longest pause between two looks at due transfers.
@@ -191,5 +245,5 @@ func (a *App) cleanUp(ctx context.Context) error {
 		_, err := a.store.Pool.Exec(ctx, sql)
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, a.billing.CleanUp(ctx), a.tokens.CleanUp(ctx))...)
 }
