@@ -27,6 +27,7 @@
 - **A mismatch outlives failed lookups.** `hcb_transfers.mismatch` holds a transfer until a verified match or an operator clears it. Absence never does. An incomplete answer is never credited, but what it does say still counts as a mismatch.
 - **Detached work goes through `grace`**, so that stopping stays within its limit. Record outcomes with `grace.Record`.
 - **Changing a run ends its sharing.** Call `runs.Service.Invalidate` or `InvalidateStorage` before forwarding a change. Reopening and resurrecting a run already do this in their transactions.
+- **Only a start uses the run token.** `apify.Client.StartRun` sends it, and only `runs.Service.Launch` calls that. Every other request uses `APIFY_TOKEN`, also to reboot, change or resurrect a run. Never try a refused start again with the other token.
 - **Ownership comes from the database.** When it cannot answer, deny. New upstream operations are denied until `policy` lists them.
 - **Versions of Actors stay private.** Their routes are denied, and `proxy.publicVersion` lists the only fields of a version that any answer may have. An answer with a version goes through `writeEdited`, never `forward`.
 - **Unknown permissions are full permissions.** Unless `AllowFullPermissionActors` is set, only `apify.LimitedPermissions` lets a run change into an Actor. Read the level with `FreshActor`, after the body and before the run changes, and never fall back to a remembered one.

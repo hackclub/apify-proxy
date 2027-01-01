@@ -40,7 +40,7 @@ func newEnv(t *testing.T, tweak ...func(*Options)) *env {
 	t.Helper()
 	t.Parallel()
 	e := &env{t: t, ctx: context.Background(), store: testdb.New(t), fake: fakeapify.New(t), logs: &testlog.Buffer{}}
-	client, err := apify.New(e.fake.URL, fakeapify.Token)
+	client, err := apify.New(e.fake.URL, fakeapify.Token, "")
 	if err != nil {
 		t.Fatal(err)
 	}

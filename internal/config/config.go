@@ -27,8 +27,10 @@ type Config struct {
 	// MigrateOnStart lets the server update the schema itself.
 	MigrateOnStart bool
 
-	ApifyToken   string
-	ApifyBaseURL string
+	ApifyToken string
+	// ApifyRunToken starts runs instead of ApifyToken, unless it is empty.
+	ApifyRunToken string
+	ApifyBaseURL  string
 	// ApifyMCPURL is Apify's own MCP server.
 	ApifyMCPURL string
 	// MCPAllowedOrigins are the web origins, besides PublicURL, whose pages may
@@ -88,9 +90,10 @@ func Load(getenv func(string) string) (*Config, error) {
 
 		MigrateOnStart: l.boolean("MIGRATE_ON_START", false),
 
-		ApifyToken:   l.required("APIFY_TOKEN"),
-		ApifyBaseURL: l.url("APIFY_BASE_URL", "https://api.apify.com"),
-		ApifyMCPURL:  l.url("APIFY_MCP_URL", "https://mcp.apify.com"),
+		ApifyToken:    l.required("APIFY_TOKEN"),
+		ApifyRunToken: l.token("APIFY_RUN_TOKEN"),
+		ApifyBaseURL:  l.url("APIFY_BASE_URL", "https://api.apify.com"),
+		ApifyMCPURL:   l.url("APIFY_MCP_URL", "https://mcp.apify.com"),
 
 		MCPAllowedOrigins:    l.origins("MCP_ALLOWED_ORIGINS"),
 		TokenRequestsEnabled: l.boolean("TOKEN_REQUESTS_ENABLED", true),
@@ -162,7 +165,11 @@ func Load(getenv func(string) string) (*Config, error) {
 
 // Secrets lists the values that must never appear in logs.
 func (c *Config) Secrets() []string {
-	return []string{c.ApifyToken, c.HCBClientSecret, c.AdminPassword, c.DatabaseURL, c.encryptionKeyText}
+	secrets := []string{c.ApifyToken, c.HCBClientSecret, c.AdminPassword, c.DatabaseURL, c.encryptionKeyText}
+	if c.ApifyRunToken != "" {
+		secrets = append(secrets, c.ApifyRunToken)
+	}
+	return secrets
 }
 
 type loader struct {
@@ -180,6 +187,18 @@ func (l *loader) required(key string) string {
 	v := l.get(key)
 	if v == "" {
 		l.fail(key, "is required")
+	}
+	return v
+}
+
+// token reads an optional credential that goes into a header.
+func (l *loader) token(key string) string {
+	v := l.get(key)
+	for _, r := range v {
+		if r <= ' ' || r > '~' {
+			l.fail(key, "must be one token, without spaces or quotation marks")
+			return ""
+		}
 	}
 	return v
 }

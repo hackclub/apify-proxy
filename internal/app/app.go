@@ -48,7 +48,7 @@ const pollEvery = 30 * time.Second
 
 // New builds the service.
 func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
-	client, err := apify.New(cfg.ApifyBaseURL, cfg.ApifyToken)
+	client, err := apify.New(cfg.ApifyBaseURL, cfg.ApifyToken, cfg.ApifyRunToken)
 	if err != nil {
 		return nil, err
 	}

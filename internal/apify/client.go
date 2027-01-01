@@ -3,6 +3,7 @@ package apify
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,11 +16,12 @@ import (
 	"time"
 )
 
-// Client sends requests with the service's own Apify token.
+// Client sends requests with the service's own Apify tokens.
 type Client struct {
 	Base      *url.URL
 	Transport http.RoundTripper
 	token     string
+	runToken  string // only for StartRun
 	http      *http.Client
 	actors    actorCache
 }
@@ -27,8 +29,9 @@ type Client struct {
 // maxJSON bounds the JSON documents that the service itself reads.
 const maxJSON = 16 << 20
 
-// New returns a client for one Apify account.
-func New(base, token string) (*Client, error) {
+// New returns a client for one Apify account. Runs are started with runToken, or
+// with token when it is empty.
+func New(base, token, runToken string) (*Client, error) {
 	u, err := url.Parse(strings.TrimRight(base, "/"))
 	if err != nil {
 		return nil, errors.New("invalid Apify base URL")
@@ -45,7 +48,7 @@ func New(base, token string) (*Client, error) {
 		// Bodies pass through exactly as upstream encoded them.
 		DisableCompression: true,
 	}
-	c := &Client{Base: u, Transport: transport, token: token}
+	c := &Client{Base: u, Transport: transport, token: token, runToken: cmp.Or(runToken, token)}
 	c.http = &http.Client{
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -53,8 +56,11 @@ func New(base, token string) (*Client, error) {
 	return c, nil
 }
 
-// Authorize replaces any credentials in h with the upstream token.
-func (c *Client) Authorize(h http.Header) { h.Set("Authorization", "Bearer "+c.token) }
+// Authorize replaces any credentials in h with the upstream token. It is never
+// the one that starts runs.
+func (c *Client) Authorize(h http.Header) { authorize(h, c.token) }
+
+func authorize(h http.Header, token string) { h.Set("Authorization", "Bearer "+token) }
 
 // URL builds an upstream URL from an escaped path and a raw query.
 func (c *Client) URL(escapedPath, rawQuery string) (*url.URL, error) {
@@ -69,6 +75,10 @@ func (c *Client) URL(escapedPath, rawQuery string) (*url.URL, error) {
 
 // Do sends one request. The caller closes the response body.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, header http.Header, body []byte) (*http.Response, error) {
+	return c.do(ctx, c.token, method, path, query, header, body)
+}
+
+func (c *Client) do(ctx context.Context, token, method, path string, query url.Values, header http.Header, body []byte) (*http.Response, error) {
 	u, err := c.URL(path, query.Encode())
 	if err != nil {
 		return nil, err
@@ -80,7 +90,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	if header != nil {
 		req.Header = header.Clone()
 	}
-	c.Authorize(req.Header)
+	authorize(req.Header, token)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -155,7 +165,18 @@ type Response struct {
 
 // Exchange sends a request and reads the whole response, whatever its status.
 func (c *Client) Exchange(ctx context.Context, method, path string, query url.Values, header http.Header, body []byte) (*Response, error) {
-	resp, err := c.Do(ctx, method, path, query, header, body)
+	return c.exchange(ctx, c.token, method, path, query, header, body)
+}
+
+// StartRun is Exchange for the one request that starts a run of an Actor or a
+// task. The token of this request decides what the run can access. Requests
+// about a run that exists, also to restart or change it, go through Exchange.
+func (c *Client) StartRun(ctx context.Context, path string, query url.Values, header http.Header, body []byte) (*Response, error) {
+	return c.exchange(ctx, c.runToken, http.MethodPost, path, query, header, body)
+}
+
+func (c *Client) exchange(ctx context.Context, token, method, path string, query url.Values, header http.Header, body []byte) (*Response, error) {
+	resp, err := c.do(ctx, token, method, path, query, header, body)
 	if err != nil {
 		return nil, err
 	}

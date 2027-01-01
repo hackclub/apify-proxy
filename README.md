@@ -35,6 +35,39 @@ On a machine without HCB, set `BILLING_ENABLED=false`. Accounts then need no org
 - **Health.** `GET /health` answers 200, or 503 when the database is unreachable. Use it for readiness and startup checks. Do not use it for liveness, because a restart does not repair the database.
 - **Stopping.** After SIGTERM the server accepts requests for 3 more seconds, gives open requests and background work 17 more, and exits after 25 at the latest. Allow it 30. A start or transfer that was cut off is looked up after the restart, not sent again.
 
+### Start runs with a token of their own
+
+Apify gives each run a token, and [the token that starts the run](https://docs.apify.com/actors/running/restricted-access) decides what that one can access. Set `APIFY_RUN_TOKEN` to start runs with a scoped token in **Restricted access** mode, so that an Actor cannot reach the rest of the shared account. The proxy uses it only to start runs of Actors and tasks. Everything else, such as reading runs, results and costs, keeps using `APIFY_TOKEN`. Without the setting, `APIFY_TOKEN` starts the runs too.
+
+Create the token in Apify Console under **Settings > API & Integrations**, in the same account as `APIFY_TOKEN`. Otherwise the proxy cannot find the runs that it started.
+
+1. Turn on **Limit token permissions**.
+2. Under **Account-level permissions**, give it **Run** for **Actors**. The Console adds **Read**.
+3. If you grant saved tasks to accounts, also give it **Read** for those tasks. Apify has [no permission to run a task](https://docs.apify.com/account/api-tokens/limited-permissions#allow-a-token-to-run-a-task): it takes **Read** on the task and **Run** on its Actor.
+4. Under **Running Actors**, select **Restricted access**. With **Full access**, which is the default, runs are not restricted.
+5. **Allow this token to run full-permission Actors** can stay on. The proxy starts every Actor with limited permissions unless `ALLOW_FULL_PERMISSION_ACTORS=true`.
+6. Leave **Allow this token to access default run storages** off. The proxy reads results with `APIFY_TOKEN`. Every run gets the same permissions as this token, so each one that you add is for the Actors of all accounts.
+
+Apify also recommends [two account settings](https://docs.apify.com/actors/running/restricted-access#restrict-access-to-your-run-data) that keep others from reading the data of runs.
+
+**What stops working:**
+
+- **Actors that create storages**, such as named datasets and key-value stores. The run starts and then fails with `insufficient permissions` in its log. Apify cannot tell before the start, and the run is billed. Clients can still create storages through the proxy.
+- **Server Actors.** Apify refuses the start with status 400 and `actor-restricted-access-permission-mode-not-supported`.
+- **Actors that read more than their own default storages**, such as a storage that their input names or the results of other Actors that they run.
+
+The proxy passes Apify's refusal on and does not try again with `APIFY_TOKEN`.
+
+**Runs that exist already.** This is what Apify's documentation said in January 2027 about the token for the three requests that make a run go on. The proxy sends all of them with `APIFY_TOKEN`:
+
+| Request | Token that Apify asks for |
+|---|---|
+| [`reboot`](https://docs.apify.com/api/v2/actor-run-reboot-post) | No particular one. It must be valid and have sufficient permissions. |
+| [`resurrect`](https://docs.apify.com/api/v2/post-resurrect-run) | The same. |
+| [`metamorph`](https://docs.apify.com/api/client/js/reference/class/RunClient#metamorph) | Only the run's own token, which Apify gives to the Actor as `APIFY_TOKEN`. Apify rejects any other. So neither token of the proxy fits, and Apify should refuse a metamorph that a client requests. An Actor can still change its own run. |
+
+Apify does not say whether a run keeps its restrictions when somebody reboots or resurrects it with another token. Do not rely on it: such a run may get the access that a start with `APIFY_TOKEN` gives.
+
 ### Put it behind a reverse proxy
 
 Two limits count by network: [open token requests](#asking-for-a-token) and wrong passwords at `/admin/`. A network is one IPv4 address or a /48 of IPv6, because one customer can have a whole /48. Behind a reverse proxy, load balancer or ingress, every request comes from that proxy. So tell the server where the client's address is:

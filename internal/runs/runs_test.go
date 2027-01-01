@@ -30,7 +30,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	t.Parallel()
 	fake, s := fakeapify.New(t), testdb.New(t)
-	c, err := apify.New(fake.URL, fakeapify.Token)
+	c, err := apify.New(fake.URL, fakeapify.Token, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,8 +19,11 @@ import (
 	"time"
 )
 
-// Token is the only credential the fake accepts.
+// Token is the only credential the fake accepts, unless TwoTokens is set.
 const Token = "upstream-token-example"
+
+// RunToken is the credential for starting runs when TwoTokens is set.
+const RunToken = "start-only-credential-example"
 
 // Outcome says how a run ends.
 type Outcome struct {
@@ -65,6 +68,9 @@ type Server struct {
 	storages map[string]*Storage
 	requests []Request
 
+	// TwoTokens makes the fake accept RunToken for starting a run and Token for
+	// everything else, and refuse each of them for the other's requests.
+	TwoTokens bool
 	// Memory is the default memory in MB of an Actor or a saved task.
 	Memory map[string]int
 	// HideEnd leaves finishedAt out of run objects.
@@ -292,9 +298,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.requests = append(s.requests, Request{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("Authorization")})
-	intercept := s.Intercept
+	intercept, two := s.Intercept, s.TwoTokens
 	s.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer "+Token {
+	want, other := Token, ""
+	if two {
+		other = RunToken
+		if StartsRun(r.Method, r.URL.Path) {
+			want, other = other, want
+		}
+	}
+	switch token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); {
+	case token == want:
+	case token != "" && token == other:
+		Fail(w, 403, "insufficient-permissions")
+		return
+	default:
 		Fail(w, 401, "user-or-token-not-found")
 		return
 	}
@@ -321,6 +339,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		Fail(w, 404, "page-not-found")
 	}
+}
+
+// StartsRun reports whether a request starts a new run of an Actor or a task.
+func StartsRun(method, path string) bool {
+	seg := strings.Split(strings.Trim(path, "/"), "/")
+	return method == http.MethodPost && len(seg) == 4 && slices.Contains([]string{"actors", "acts", "actor-tasks"}, seg[1]) &&
+		slices.Contains([]string{"runs", "run-sync", "run-sync-get-dataset-items"}, seg[3])
 }
 
 func findActor(ident string) map[string]any {

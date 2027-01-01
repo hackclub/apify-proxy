@@ -203,7 +203,7 @@ func (s *Service) launch(ctx context.Context, p *Pending, path string, query url
 		agent += " "
 	}
 	h.Set("User-Agent", agent+TokenMarker+p.Token)
-	resp, err := s.Client.Exchange(ctx, http.MethodPost, path, query, h, body)
+	resp, err := s.Client.StartRun(ctx, path, query, h, body)
 	ctx, cancel := s.Grace.Record(ctx)
 	defer cancel()
 	if err != nil {

@@ -23,7 +23,7 @@ func forwardServer(t *testing.T, upstream http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	up := httptest.NewServer(upstream)
 	t.Cleanup(up.Close)
-	client, err := apify.New(up.URL, upstreamToken)
+	client, err := apify.New(up.URL, upstreamToken, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestForwardTruncationIsVisibleToTheClient(t *testing.T) {
 func TestForwardUpstreamDown(t *testing.T) {
 	up := httptest.NewServer(http.NotFoundHandler())
 	up.Close()
-	client, _ := apify.New(up.URL, upstreamToken)
+	client, _ := apify.New(up.URL, upstreamToken, "")
 	f := newForwarder(client, slog.New(slog.DiscardHandler))
 	w := httptest.NewRecorder()
 	f.forward(w, httptest.NewRequest("GET", "/v2/store", nil), "/v2/store", "")

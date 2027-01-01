@@ -167,6 +167,31 @@ func TestSecretsIncludeEncryptionKey(t *testing.T) {
 	}
 }
 
+func TestRunTokenIsOptionalAndSecret(t *testing.T) {
+	for value, want := range map[string]string{"": "", " \t\n": "", " apify_example_run_token\n": "apify_example_run_token", "apify_example_token": "apify_example_token"} {
+		m := valid()
+		if value != "" {
+			m["APIFY_RUN_TOKEN"] = value
+		}
+		c, err := load(m)
+		if err != nil || c == nil {
+			t.Fatalf("%q: %v", value, err)
+		}
+		secrets := c.Secrets()
+		if slices.Contains(secrets, "") || !slices.Contains(secrets, m["APIFY_TOKEN"]) || (want != "" && !slices.Contains(secrets, want)) {
+			t.Errorf("%q: %d secrets, one is missing or empty", value, len(secrets))
+		}
+	}
+	// Nothing could be sent with these, so every start would fail.
+	for _, bad := range []string{"two words-SECRET", "two\nlines-SECRET", "nul\x00-SECRET", "\u201cquoted-SECRET\u201d"} {
+		m := valid()
+		m["APIFY_RUN_TOKEN"] = bad
+		if _, err := load(m); err == nil || !strings.Contains(err.Error(), "APIFY_RUN_TOKEN") || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
 func TestErrorsNeverEchoSecrets(t *testing.T) {
 	m := valid()
 	m["TOKEN_ENCRYPTION_KEY"] = "not-a-valid-key-SECRET"
