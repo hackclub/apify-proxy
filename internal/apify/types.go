@@ -111,8 +111,9 @@ type Actor struct {
 	Memory Memory `json:"-"`
 }
 
-// FullPermissions is the level at which an Actor can read the whole account.
-const FullPermissions = "FULL_PERMISSIONS"
+// LimitedPermissions is the only level known to keep an Actor away from the
+// rest of the account. Treat any other, or none, as full access.
+const LimitedPermissions = "LIMITED_PERMISSIONS"
 
 type actorCache struct {
 	mu      sync.Mutex
@@ -139,6 +140,13 @@ func (c *Client) Actor(ctx context.Context, ident string) (*Actor, error) {
 	if ok && now.Before(e.expires) {
 		return &e.actor, nil
 	}
+	return c.FreshActor(ctx, ident)
+}
+
+// FreshActor is Actor for decisions that cannot use a remembered answer. When
+// the lookup fails, so does this.
+func (c *Client) FreshActor(ctx context.Context, ident string) (*Actor, error) {
+	now := time.Now()
 	var full struct {
 		Actor
 		Defaults struct {

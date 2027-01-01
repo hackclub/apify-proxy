@@ -197,7 +197,12 @@ func (c *call) active() error {
 // actor resolves an Actor that the caller may use. A private Actor of the
 // shared account looks missing unless the operator granted it.
 func (h *Handler) actor(c *call, ident string) (*apify.Actor, error) {
-	a, err := h.Client.Actor(c.ctx, ident)
+	return h.usable(c, ident, h.Client.Actor)
+}
+
+// usable is actor with a choice of how to look the Actor up.
+func (h *Handler) usable(c *call, ident string, lookup func(context.Context, string) (*apify.Actor, error)) (*apify.Actor, error) {
+	a, err := lookup(c.ctx, ident)
 	if err != nil {
 		return nil, err
 	}

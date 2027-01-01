@@ -448,7 +448,7 @@ func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use 
 	}
 	if !h.AllowFullPermissionActors {
 		// A full-permission run could read every tenant's data.
-		q.Set(permissionOption, "LIMITED_PERMISSIONS")
+		q.Set(permissionOption, apify.LimitedPermissions)
 	}
 	run, resp, err := h.Runs.Launch(c.ctx, p, t.path, q, upstreamHeader(c.r.Header), body)
 	if resp != nil {
@@ -599,26 +599,42 @@ func (h *Handler) answerSync(c *call, run *apify.Run) error {
 	return nil
 }
 
+// metamorphTarget resolves the Actor that a run is to change into. No option
+// of that request limits the permissions, as forcePermissionLevel does for a
+// start, so the Actor itself must be known to have limited ones now.
+func (h *Handler) metamorphTarget(c *call, ident string) (*apify.Actor, error) {
+	if h.AllowFullPermissionActors {
+		return h.actor(c, ident)
+	}
+	a, err := h.usable(c, ident, h.Client.FreshActor)
+	if err != nil {
+		return nil, err
+	}
+	if a.PermissionLevel != apify.LimitedPermissions {
+		return nil, fail(http.StatusForbidden, "full-permission-actor-not-allowed", "This Actor is not known to have limited permissions. It could have full access to the shared account, so the proxy does not run it.")
+	}
+	return a, nil
+}
+
 // reopen handles the operations that make a run spend again.
 func (h *Handler) reopen(c *call, runID, op string) error {
 	query, _ := url.ParseQuery(c.query)
-	if c.m.Kind == policy.RunMetamorph {
-		ident := query.Get("targetActorId")
-		if ident == "" {
-			return fail(http.StatusBadRequest, "invalid-value", "targetActorId is required.")
-		}
-		a, err := h.actor(c, ident)
-		if err != nil {
-			return err
-		}
-		if a.PermissionLevel == apify.FullPermissions && !h.AllowFullPermissionActors {
-			return fail(http.StatusForbidden, "full-permission-actor-not-allowed", "This Actor needs full access to the shared account, so the proxy does not run it.")
-		}
-		query.Set("targetActorId", a.ID)
+	ident := query.Get("targetActorId")
+	if c.m.Kind == policy.RunMetamorph && ident == "" {
+		return fail(http.StatusBadRequest, "invalid-value", "targetActorId is required.")
 	}
 	body, err := c.body()
 	if err != nil {
 		return err
+	}
+	if c.m.Kind == policy.RunMetamorph {
+		// This comes after the body, which a client can send as slowly as it
+		// likes, and before anything about the run changes.
+		a, err := h.metamorphTarget(c, ident)
+		if err != nil {
+			return err
+		}
+		query.Set("targetActorId", a.ID)
 	}
 	if c.m.Kind == policy.RunResurrect {
 		requested, err := requestedLimit(query)
