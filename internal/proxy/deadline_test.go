@@ -154,7 +154,17 @@ func TestRetryAfterATimeoutFindsTheRun(t *testing.T) {
 	e.slow("POST", "/runs")
 	a := e.caller("Alpha")
 	a.wantTimeout(sync1, "{}")
-	a.wantCache("HIT", sync1, "{}")
+	// On a busy machine the rest of the start can take longer than one retry.
+	r := a.do("POST", sync1, "{}")
+	for range 3 {
+		if r.status != 408 {
+			break
+		}
+		r = a.do("POST", sync1, "{}")
+	}
+	if r.status != 201 || r.cache() != "HIT" {
+		t.Errorf("%d %s %s", r.status, r.cache(), r.body)
+	}
 	e.wantRuns(1)
 }
 

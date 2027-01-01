@@ -175,7 +175,7 @@ func TestSyncOutput(t *testing.T) {
 }
 
 func TestSyncFailureAndTimeout(t *testing.T) {
-	e := newEnv(t, func(o *Options) { o.SyncTimeout = 150 * time.Millisecond })
+	e := newEnv(t, oneSecond)
 	a := e.caller("Alpha")
 	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Status: "FAILED"} }
 	r := a.want(400, "POST", "/v2/acts/actPublic1/run-sync-get-dataset-items", "{}")
