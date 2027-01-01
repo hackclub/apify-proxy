@@ -35,6 +35,22 @@ On a machine without HCB, set `BILLING_ENABLED=false`. Accounts then need no org
 - **Health.** `GET /health` answers 200, or 503 when the database is unreachable. Use it for readiness and startup checks. Do not use it for liveness, because a restart does not repair the database.
 - **Stopping.** After SIGTERM the server accepts requests for 3 more seconds, gives open requests and background work 17 more, and exits after 25 at the latest. Allow it 30. A start or transfer that was cut off is looked up after the restart, not sent again.
 
+### Put it behind a reverse proxy
+
+Two limits count by network: [open token requests](#asking-for-a-token) and wrong passwords at `/admin/`. A network is one IPv4 address or a /48 of IPv6, because one customer can have a whole /48. Behind a reverse proxy, load balancer or ingress, every request comes from that proxy. So tell the server where the client's address is:
+
+```sh
+CLIENT_IP_HEADER=X-Forwarded-For
+TRUSTED_PROXIES=127.0.0.1,10.0.0.0/8
+```
+
+- **`CLIENT_IP_HEADER`** is the header in which your proxy sends the address, such as `X-Forwarded-For`, `X-Real-IP` or `CF-Connecting-IP`. The proxy must replace it or add to its end. If it passes on what the client sent, clients can choose their address. `Forwarded` is not supported.
+- **`TRUSTED_PROXIES`** lists the addresses and ranges from which your proxies connect. The header of any other peer is ignored. If there are several addresses in the header, the last one that is not a trusted proxy counts. List only proxies, because a client in one of these ranges could choose its address too.
+
+Set both or none. By default no header counts, and the address of the peer does. **Without these settings, all clients of a proxy are one network**: they share the limits, and a stranger's wrong passwords slow down everybody. The server logs a warning when it sees this. Versions before schema 0017 trusted `X-Forwarded-For` from every private address without a setting.
+
+**Wrong passwords.** After 10 wrong passwords, a network waits 1 second before the next try, then 2, 4 and so on, up to a minute. Until then it gets status 429 with `Retry-After`, even for the right password. An hour without a wrong one ends this. Other networks are not affected. A browser that has signed in keeps a cookie for 90 days that gives it a count of its own, so nobody in the same network can make it wait. The cookie does not replace the password. A browser or script without the cookie can have to wait for somebody else in its network. Then sign in from another network. Each server process counts for itself.
+
 ### Serve the admin site from another hostname
 
 The API returns files that Actors and callers stored, and some of them are web pages. Every `/v2` response has `Content-Security-Policy: sandbox`, so a browser runs no scripts in them and keeps them away from the pages of this service. For a second barrier, serve `/admin/` and `/approve/` from a hostname that has no `/v2`. The server has no setting for this. Your reverse proxy or ingress does it, in front of the same server:
@@ -79,6 +95,7 @@ server {
 - **Redirect, do not proxy, these paths on the API hostname.** The sign-in cookie belongs to one hostname. A sign-in that starts on `admin.example.com` must also end there.
 - **Pass the `Host` header on.** The server compares it with the `Origin` of a request to refuse requests from other sites.
 - **Do not let clients reach the server directly**, or they can go around these rules.
+- **Trust this proxy** with `CLIENT_IP_HEADER=X-Forwarded-For` and `TRUSTED_PROXIES=127.0.0.1`, as [above](#put-it-behind-a-reverse-proxy).
 - The start page of the admin site derives the address of the MCP server from its own hostname. Give agents `https://api.example.com/mcp` instead.
 
 ### Connect HCB
@@ -129,6 +146,8 @@ Leave out `headers` if the agent has no token yet. Clients that run in a web pag
 4. The agent passes the token as the `token` argument of the other tools, sends it as a Bearer token, or uses it with an Apify client. `get_token_status` shows what is left of the token, what is left of the shared monthly limit and when that starts again, and the most that the next run can cost.
 
 `open_token_request_form` opens the app for a person who wants to choose everything. The same form is at `/approve/`. After the approval the app sends the agent a message, if the client supports that. The person can send it again or show the token in the app instead, until somebody has collected it.
+
+One [network](#put-it-behind-a-reverse-proxy) can have 20 open requests (`MAX_OPEN_TOKEN_REQUESTS_PER_NETWORK`, 0 for no limit), and all together 1000. A request stops counting when it is approved, denied or over. The network is stored only while a request is open, and removed within minutes after.
 
 Any manager of an HCB organization can approve a token for their own organization, up to its monthly limit. To allow only tokens that an operator makes, set `TOKEN_REQUESTS_ENABLED=false`.
 

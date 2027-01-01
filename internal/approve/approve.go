@@ -184,7 +184,7 @@ func (s *server) create(r *http.Request) (any, error) {
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	q, claim, err := s.Tokens.Request(r.Context(), tokens.Address(r), in)
+	q, claim, err := s.Tokens.Request(r.Context(), s.Tokens.Networks.Of(r), in)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +252,7 @@ func (s *server) answer(w http.ResponseWriter, r *http.Request, f func(*http.Req
 			status = http.StatusForbidden
 		case errors.Is(err, tokens.ErrClosed):
 			status = http.StatusConflict
-		case errors.Is(err, tokens.ErrBusy):
+		case errors.Is(err, tokens.ErrBusy), errors.Is(err, tokens.ErrNetworkBusy):
 			status = http.StatusTooManyRequests
 		}
 		out = map[string]string{"error": strings.ToUpper(words[:1]) + words[1:]}

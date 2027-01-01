@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -35,6 +37,13 @@ type Config struct {
 	// TokenRequestsEnabled lets agents ask for limited tokens, which managers
 	// of HCB organizations approve.
 	TokenRequestsEnabled bool
+	// MaxOpenTokenRequestsPerNetwork can be zero for no limit.
+	MaxOpenTokenRequestsPerNetwork int64
+
+	// ClientIPHeader is where the reverse proxies in TrustedProxies write the
+	// client's address. Both are set or none.
+	ClientIPHeader string
+	TrustedProxies []netip.Prefix
 
 	HCBBaseURL      string
 	HCBClientID     string
@@ -85,6 +94,11 @@ func Load(getenv func(string) string) (*Config, error) {
 
 		MCPAllowedOrigins:    l.origins("MCP_ALLOWED_ORIGINS"),
 		TokenRequestsEnabled: l.boolean("TOKEN_REQUESTS_ENABLED", true),
+		// 1000 is the limit of all networks together.
+		MaxOpenTokenRequestsPerNetwork: l.integer("MAX_OPEN_TOKEN_REQUESTS_PER_NETWORK", 20, 0, 1000),
+
+		ClientIPHeader: l.header("CLIENT_IP_HEADER"),
+		TrustedProxies: l.networks("TRUSTED_PROXIES"),
 
 		HCBBaseURL:      l.url("HCB_BASE_URL", "https://hcb.hackclub.com"),
 		HCBClientID:     l.get("HCB_CLIENT_ID"),
@@ -120,6 +134,13 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if c.AdminUsername != "" && strings.Contains(c.AdminUsername, ":") {
 		l.fail("ADMIN_USERNAME", "must not contain a colon")
+	}
+	// One without the other is a mistake that would put all clients together.
+	if l.get("CLIENT_IP_HEADER") != "" && l.get("TRUSTED_PROXIES") == "" {
+		l.fail("TRUSTED_PROXIES", "is required because CLIENT_IP_HEADER is set")
+	}
+	if l.get("CLIENT_IP_HEADER") == "" && l.get("TRUSTED_PROXIES") != "" {
+		l.fail("CLIENT_IP_HEADER", "is required because TRUSTED_PROXIES is set")
 	}
 	if level := l.get("LOG_LEVEL"); level != "" {
 		if err := c.LogLevel.UnmarshalText([]byte(level)); err != nil {
@@ -223,6 +244,55 @@ func (l *loader) origins(key string) []string {
 			return nil
 		}
 		out = append(out, v)
+	}
+	return out
+}
+
+// header reads the name of a header.
+func (l *loader) header(key string) string {
+	v := l.get(key)
+	for _, r := range v {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' {
+			l.fail(key, "must be the name of a header, such as X-Forwarded-For")
+			return ""
+		}
+	}
+	if strings.EqualFold(v, "Forwarded") {
+		l.fail(key, "must be a header with plain addresses, such as X-Forwarded-For, and not Forwarded")
+		return ""
+	}
+	return http.CanonicalHeaderKey(v)
+}
+
+// networks reads addresses and CIDR ranges. IPv4 ranges in their IPv6 form
+// become plain ones, because peers are compared in that form.
+func (l *loader) networks(key string) []netip.Prefix {
+	var out []netip.Prefix
+	given := l.get(key)
+	for v := range strings.SplitSeq(given, ",") {
+		if v = strings.TrimSpace(v); v == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(v)
+		if err != nil {
+			a, err := netip.ParseAddr(v)
+			if err != nil || a.Zone() != "" {
+				l.fail(key, "must be addresses or ranges such as 10.0.0.0/8, separated by commas")
+				return nil
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		if p.Addr().Is4In6() {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		if p.Bits() <= 0 {
+			l.fail(key, "must not contain every address, because then anybody could choose their own")
+			return nil
+		}
+		out = append(out, p.Masked())
+	}
+	if given != "" && len(out) == 0 {
+		l.fail(key, "must have at least one address")
 	}
 	return out
 }

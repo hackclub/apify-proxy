@@ -40,6 +40,8 @@ type Options struct {
 	SyncTimeout time.Duration
 	// AllowFullPermissionActors lets runs read the whole shared account.
 	AllowFullPermissionActors bool
+	// ClientIPHeader can hold the client's address, which Apify must not get.
+	ClientIPHeader string
 }
 
 // Handler serves /v2.
@@ -90,6 +92,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Max-Age", "86400")
 		w.WriteHeader(http.StatusNoContent)
 		return
+	}
+	if h.ClientIPHeader != "" {
+		r = r.Clone(r.Context())
+		r.Header.Del(h.ClientIPHeader)
 	}
 	if err := h.serve(w, r); err != nil {
 		h.answerError(w, r.Context(), err)

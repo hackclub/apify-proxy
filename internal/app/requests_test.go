@@ -505,7 +505,7 @@ func TestDeniedAtHCB(t *testing.T) {
 }
 
 func TestRequestLimits(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, behind...)
 	from := func(address string) bool {
 		r := e.send("POST", "/approve/", `{"max_limit_usd":1}`, func(r *http.Request) { r.Header.Set("X-Forwarded-For", "198.51.100.1, "+address) })
 		if r.status != 200 && r.status != 429 {

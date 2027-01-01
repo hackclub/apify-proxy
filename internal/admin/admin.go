@@ -22,6 +22,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/network"
 	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/store"
 	"github.com/hackclub/apify-proxy/internal/tenant"
@@ -43,9 +44,16 @@ type Options struct {
 	Username, Password      string
 	DefaultSpendLimitMicros int64
 	DefaultRunMaxMicros     int64
+	// Networks tells who sends a password.
+	Networks *network.Finder
+	// Key signs the cookies of known browsers.
+	Key []byte
 }
 
-type server struct{ Options }
+type server struct {
+	Options
+	guard guard
+}
 
 // withCookie is an answer that also sets a cookie.
 type withCookie struct {
@@ -68,7 +76,7 @@ func bad(message string) error { return &problem{http.StatusBadRequest, message}
 
 // New returns the handler for everything below /admin/.
 func New(o Options) http.Handler {
-	s := &server{o}
+	s := &server{Options: o}
 	mux := http.NewServeMux()
 	route := func(pattern string, status int, f func(*http.Request) (any, error)) {
 		method, path, _ := strings.Cut(pattern, " ")
@@ -207,7 +215,8 @@ func New(o Options) http.Handler {
 	return s.protect(http.NewCrossOriginProtection().Handler(mux))
 }
 
-// protect requires the operator's password and sets strict headers.
+// protect requires the operator's password, slows down guesses and sets strict
+// headers.
 func (s *server) protect(next http.Handler) http.Handler {
 	wantUser, wantPass := sha256.Sum256([]byte(s.Username)), sha256.Sum256([]byte(s.Password))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -221,6 +230,10 @@ func (s *server) protect(next http.Handler) http.Handler {
 		gotUser, gotPass := sha256.Sum256([]byte(user)), sha256.Sum256([]byte(pass))
 		// Hashes have one length, so the comparison reveals nothing.
 		match := subtle.ConstantTimeCompare(gotUser[:], wantUser[:]) & subtle.ConstantTimeCompare(gotPass[:], wantPass[:])
+		// A request without a password is no guess. Browsers send one first.
+		if ok && !s.admit(w, r, match == 1) {
+			return
+		}
 		if !ok || match != 1 {
 			h.Set("WWW-Authenticate", `Basic realm="admin", charset="UTF-8"`)
 			writeJSON(w, http.StatusUnauthorized, object{"error": "wrong username or password"})

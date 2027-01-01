@@ -66,10 +66,14 @@ func newEnvMore(t *testing.T, vars ...string) *env {
 	return e
 }
 
+func (e *env) logger() *slog.Logger {
+	return logx.New(e.logs, slog.LevelDebug, e.cfg.Secrets()...)
+}
+
 // start runs the service as cmd/server does.
 func (e *env) start() {
 	e.t.Helper()
-	a, err := New(e.cfg, e.store, logx.New(e.logs, slog.LevelDebug, e.cfg.Secrets()...))
+	a, err := New(e.cfg, e.store, e.logger())
 	if err != nil || a == nil {
 		e.t.Fatal(err)
 	}

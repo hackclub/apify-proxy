@@ -25,6 +25,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/network"
 	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/secret"
 	"github.com/hackclub/apify-proxy/internal/store"
@@ -59,9 +60,11 @@ const (
 
 // Errors of requests.
 var (
-	ErrOff    = errors.New("token requests are turned off on this server")
-	ErrBusy   = errors.New("there are too many open token requests; try again later")
-	ErrClosed = errors.New("this request was decided before or has expired; make a new one")
+	ErrOff  = errors.New("token requests are turned off on this server")
+	ErrBusy = errors.New("there are too many open token requests; try again later")
+	// ErrNetworkBusy means that others can still ask.
+	ErrNetworkBusy = errors.New("your network has too many open token requests; decide one or try again later")
+	ErrClosed      = errors.New("this request was decided before or has expired; make a new one")
 )
 
 // InputError explains what is wrong with what a person or an agent sent.
@@ -84,6 +87,11 @@ type Service struct {
 	// LeastRunMicros is what the smallest run reserves. A token needs room for
 	// one.
 	LeastRunMicros int64
+	// Networks tells who asks.
+	Networks *network.Finder
+	// MaxOpenPerNetwork bounds the open requests of one network, so that it
+	// cannot take the places of all others. Zero means no limit.
+	MaxOpenPerNetwork int64
 
 	limiter limiter
 }
@@ -187,9 +195,9 @@ func seconds(d time.Duration) *int64 {
 	return &n
 }
 
-// Request records a wish from a caller at an address. The claim secret goes
-// to the caller only and is not stored.
-func (s *Service) Request(ctx context.Context, address string, a Ask) (r *Request, claim string, err error) {
+// Request records a wish from a caller in a network, as Networks names it. The
+// claim secret goes to the caller only and is not stored.
+func (s *Service) Request(ctx context.Context, from string, a Ask) (r *Request, claim string, err error) {
 	if !s.Enabled {
 		return nil, "", ErrOff
 	}
@@ -200,7 +208,7 @@ func (s *Service) Request(ctx context.Context, address string, a Ask) (r *Reques
 	if err != nil {
 		return nil, "", err
 	}
-	if !s.limiter.allow(address, time.Now()) {
+	if !s.limiter.allow(from, time.Now()) {
 		return nil, "", ErrBusy
 	}
 	if claim, err = secret.Random(32); err != nil {
@@ -212,16 +220,19 @@ func (s *Service) Request(ctx context.Context, address string, a Ask) (r *Reques
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('token requests', 0))"); err != nil {
 			return err
 		}
-		var open int
-		if err := tx.QueryRow(ctx, "SELECT count(*) FROM token_requests WHERE status = 'pending' AND expires_at > now()").Scan(&open); err != nil {
+		var open, here int64
+		if err := tx.QueryRow(ctx, "SELECT count(*), count(*) FILTER (WHERE network = $1) FROM token_requests WHERE status = 'pending' AND expires_at > now()", from).Scan(&open, &here); err != nil {
 			return err
+		}
+		if s.MaxOpenPerNetwork > 0 && here >= s.MaxOpenPerNetwork {
+			return ErrNetworkBusy
 		}
 		if open >= maxPending {
 			return ErrBusy
 		}
-		r, err = scanRequest(tx.QueryRow(ctx, `INSERT INTO token_requests (claim_hash, name, reason, max_spend_micros, run_max_micros, ttl_seconds, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7)) RETURNING `+requestColumns,
-			secret.HashAPIKey(claim), t.Name, t.Reason, t.MaxMicros, t.RunMaxMicros, seconds(t.TTL), decideWithin.Seconds()))
+		r, err = scanRequest(tx.QueryRow(ctx, `INSERT INTO token_requests (claim_hash, name, reason, max_spend_micros, run_max_micros, ttl_seconds, network, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8)) RETURNING `+requestColumns,
+			secret.HashAPIKey(claim), t.Name, t.Reason, t.MaxMicros, t.RunMaxMicros, seconds(t.TTL), from, decideWithin.Seconds()))
 		return err
 	})
 	if err != nil || r == nil {
@@ -474,10 +485,12 @@ func (a Ask) Key(account string) (store.NewKey, error) {
 	return k, nil
 }
 
-// CleanUp removes old requests. What was approved stays as a record.
+// CleanUp removes old requests. What was approved stays as a record, but not
+// where it came from, which only matters while a request is open.
 func (s *Service) CleanUp(ctx context.Context) error {
 	_, err := s.Store.Pool.Exec(ctx, "DELETE FROM token_requests WHERE status <> 'claimed' AND expires_at < now() - make_interval(secs => $1)", keepFor.Seconds())
-	return err
+	_, more := s.Store.Pool.Exec(ctx, "UPDATE token_requests SET network = NULL WHERE network IS NOT NULL AND (status <> 'pending' OR expires_at <= now())")
+	return errors.Join(err, more)
 }
 
 // Explain returns the sentence for an error that the person or agent can do
@@ -489,7 +502,7 @@ func Explain(err error) (string, bool) {
 	if errors.Is(err, store.ErrNotFound) {
 		return "there is no such token request", true
 	}
-	for _, e := range []error{ErrOff, ErrBusy, ErrClosed, billing.ErrNotConfigured, billing.ErrSignedOut, billing.ErrBadCode, billing.ErrCannotPay} {
+	for _, e := range []error{ErrOff, ErrNetworkBusy, ErrBusy, ErrClosed, billing.ErrNotConfigured, billing.ErrSignedOut, billing.ErrBadCode, billing.ErrCannotPay} {
 		if errors.Is(err, e) {
 			return e.Error(), true
 		}

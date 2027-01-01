@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -54,6 +55,42 @@ func TestDefaults(t *testing.T) {
 	}
 	if c.MigrateOnStart {
 		t.Error("migrations on start must be off by default")
+	}
+}
+
+func TestNetworkSettings(t *testing.T) {
+	m := valid()
+	c, err := load(m)
+	if err != nil || c == nil {
+		t.Fatal(err)
+	}
+	if c.ClientIPHeader != "" || len(c.TrustedProxies) != 0 || c.MaxOpenTokenRequestsPerNetwork != 20 {
+		t.Errorf("defaults: %q %v %d", c.ClientIPHeader, c.TrustedProxies, c.MaxOpenTokenRequestsPerNetwork)
+	}
+	m["CLIENT_IP_HEADER"], m["MAX_OPEN_TOKEN_REQUESTS_PER_NETWORK"] = " cf-connecting-ip ", "0"
+	m["TRUSTED_PROXIES"] = " 10.1.2.3/8, 192.0.2.1,, 2001:db8::1/32 ,::1, ::ffff:198.51.100.0/120, ::ffff:203.0.113.7"
+	c, err = load(m)
+	if err != nil || c == nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(c.TrustedProxies); c.ClientIPHeader != "Cf-Connecting-Ip" || c.MaxOpenTokenRequestsPerNetwork != 0 ||
+		got != "[10.0.0.0/8 192.0.2.1/32 2001:db8::/32 ::1/128 198.51.100.0/24 203.0.113.7/32]" {
+		t.Errorf("%q %s %d", c.ClientIPHeader, got, c.MaxOpenTokenRequestsPerNetwork)
+	}
+	for key, bad := range map[string][]string{
+		// Trusting everybody is the same as no check.
+		"TRUSTED_PROXIES":                     {"proxy.example.com", "10.0.0.0/33", "10.0.0", "10.0.0.1:80", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96", "::ffff:0.0.0.0/90", "10.0.0.0/8 192.0.2.1", "fe80::1%eth0", ",", ""},
+		"CLIENT_IP_HEADER":                    {"X Forwarded For", "X-Forwarded-For:", "X-Forwarded-For, X-Real-Ip", "Forwarded", "forwarded", "héader", ""},
+		"MAX_OPEN_TOKEN_REQUESTS_PER_NETWORK": {"-1", "1.5", "many", "1001"},
+	} {
+		for _, v := range bad {
+			m := valid()
+			m["CLIENT_IP_HEADER"], m["TRUSTED_PROXIES"] = "X-Forwarded-For", "10.0.0.0/8"
+			m[key] = v
+			if _, err := load(m); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%q: %v", key, v, err)
+			}
+		}
 	}
 }
 

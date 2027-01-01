@@ -74,7 +74,7 @@ func TestOperatorPicksAnOrganization(t *testing.T) {
 	// Signing out keeps the choice, and so does an edit that leaves it alone.
 	signedIn := maps.Clone(b.cookies)
 	b.json(200, "DELETE", "/admin/api/hcb/session", "")
-	if len(b.cookies) != 0 {
+	if b.cookies["__Host-hcb-admin"] != "" {
 		t.Errorf("%v", b.cookies)
 	}
 	if a = b.json(200, "PUT", "/admin/api/accounts/"+id, `{"name":"Alpha","spend_limit_usd":"30"}`); a["linked"] != true || a["hcb_org_id"] != "org_child1" {

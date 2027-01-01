@@ -23,6 +23,7 @@ import (
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/logx"
 	"github.com/hackclub/apify-proxy/internal/mcp"
+	"github.com/hackclub/apify-proxy/internal/network"
 	"github.com/hackclub/apify-proxy/internal/proxy"
 	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/secret"
@@ -64,17 +65,20 @@ func New(cfg *config.Config, s *store.Store, log *slog.Logger) (*App, error) {
 			RedirectURL: cfg.PublicURL + "/oauth/hcb/callback", HTTP: &http.Client{Timeout: 30 * time.Second}},
 		MinCents: cfg.BillingMinCents, Interval: cfg.BillingInterval, Window: cfg.ReconcileWindow, Grace: a.grace,
 	}
+	networks := &network.Finder{Header: cfg.ClientIPHeader, Proxies: cfg.TrustedProxies, Log: log}
 	a.tokens = &tokens.Service{Store: s, Billing: a.billing, Log: log, Enabled: cfg.TokenRequestsEnabled,
-		SpendLimitMicros: cfg.DefaultSpendLimitMicros, RunMaxMicros: cfg.DefaultRunMaxMicros, LeastRunMicros: a.runs.LeastReserve()}
+		SpendLimitMicros: cfg.DefaultSpendLimitMicros, RunMaxMicros: cfg.DefaultRunMaxMicros, LeastRunMicros: a.runs.LeastReserve(),
+		Networks: networks, MaxOpenPerNetwork: cfg.MaxOpenTokenRequestsPerNetwork}
 	api := proxy.New(proxy.Options{
 		Store: s, Client: client, Log: log, Runs: a.runs, CacheTTL: cfg.CacheDefaultTTL, MaxBodyBytes: cfg.MaxBodyBytes,
-		SyncTimeout: cfg.SyncTimeout, AllowFullPermissionActors: cfg.AllowFullPermissionActors,
+		SyncTimeout: cfg.SyncTimeout, AllowFullPermissionActors: cfg.AllowFullPermissionActors, ClientIPHeader: cfg.ClientIPHeader,
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/v2/", api)
 	mux.Handle("/admin/", admin.New(admin.Options{
 		Store: s, Client: client, Runs: a.runs, Billing: a.billing, Tokens: a.tokens, PublicURL: cfg.PublicURL, Log: log, Username: cfg.AdminUsername, Password: cfg.AdminPassword,
 		DefaultSpendLimitMicros: cfg.DefaultSpendLimitMicros, DefaultRunMaxMicros: cfg.DefaultRunMaxMicros,
+		Networks: networks, Key: cfg.EncryptionKey,
 	}))
 	mux.Handle("/approve/", approve.New(approve.Options{Tokens: a.tokens, PublicURL: cfg.PublicURL, Log: log}))
 	mux.Handle("/mcp", mcp.New(mcp.Options{

@@ -15,6 +15,7 @@
 | `tokens` | Keys with limits, and agents' requests for them |
 | `mcp` | The MCP server: token requests, the MCP App, Apify's tools |
 | `approve` | The page where a person approves a request, also used as the MCP App |
+| `network` | Which network a client is in, and whose header says so |
 | `grace` | Work that outlives its caller, and its end at shutdown |
 | `admin`, `app` | Operator site, wiring and background jobs |
 
@@ -40,6 +41,8 @@
 - **A cache key has a fixed cost.** Inputs above `cache.MaxInput` decoded run uncached, and `Handler.keying` bounds how many keys are computed at once. Never parse an input into generic values. When two inputs could mean different things, they get different keys. Change the version in `cache.Key` when equal inputs would get another key or different ones shared one.
 - **Nobody raises a shared limit by the way.** The monthly limit changes only when an operator enters a new one.
 - **Agents never approve.** Whatever an agent can learn, such as a request ID, a claim secret or the answer of any MCP tool, must not approve a request or show a person's organizations. That takes a `billing.Session`. Do not return its cookie or its code from a tool.
+- **Strangers are counted by network.** Only `network.Finder` reads a client's address. Never read `RemoteAddr` or a forwarding header anywhere else. A header counts only from a peer in `TRUSTED_PROXIES`, and never reaches Apify.
+- **A stranger never locks the operator out.** Wrong admin passwords slow down one network, or one known browser, never everybody. During a wait the right password gets the same answer as a wrong one.
 - **Payers are chosen, not typed.** To choose one takes the live HCB session of a person who may spend its money now. `billing.Payer` asks HCB each time, and `billing.Connect` makes sure that a connection that can transfer remains. Background billing needs no session.
 - **An organization pays for its own time only.** Costs can be corrected at any time, so an account with runs or transfers never changes its organization. Call `billing.Leave` or `billing.Join` under the account's lock before you change `hcb_org_id`, and `runs.Service.Attribute` after it. Each run keeps its organization in `runs.payer_org_id`, and `setCost` bills no other one. NULL means that nobody knows, so nothing is billed or credited until an operator answers. Never guess it: a missing transfer proves nothing. A transfer checks the organization again under the same lock.
 - **Apify's MCP server gets no token.** Only the tools in `mcp.discoveryTools` go there. Anything that costs money or reads data goes through the `/v2` handler with the caller's key. Results follow the schemas in `internal/mcp/upstream`.

@@ -310,7 +310,7 @@ func (s *Server) requestToken(c *call, args json.RawMessage) (object, error) {
 	if err := decode(args, &in); err != nil {
 		return nil, err
 	}
-	r, claim, err := s.Tokens.Request(c.ctx, tokens.Address(c.r), in)
+	r, claim, err := s.Tokens.Request(c.ctx, s.Tokens.Networks.Of(c.r), in)
 	if err != nil {
 		return nil, err
 	}
