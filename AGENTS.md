@@ -1,0 +1,27 @@
+# Working on this repository
+
+`make test` and `make lint` must pass. Write the failing test first. Tests use real Postgres and the fakes in `internal/fakeapify` and `internal/fakehcb`; they never call the real services.
+
+## Map
+
+| Package | Job |
+|---|---|
+| `proxy` | The `/v2` API: authentication, routing, sync endpoints, responses |
+| `policy` | Allowlist of upstream operations |
+| `tenant` | Who owns which run and storage |
+| `runs` | Starting runs, reservations, settlement, reconciliation with Apify |
+| `cache` | Cache keys and lookups |
+| `billing` | HCB connections and transfers |
+| `admin`, `app` | Operator site, wiring and background jobs |
+
+## Rules
+
+- **Record before you send.** A start or transfer is committed to the database before the request goes out.
+- **A lost answer is not a failure.** Only a dial error or a 4xx proves that nothing happened. Everything else is `uncertain` (runs) or `unknown` (transfers), and is never sent again without evidence.
+- **Ownership comes from the database.** When it cannot answer, deny. New upstream operations are denied until `policy` lists them.
+- **Money is `int64` micro-USD.** No floats. A missing cost is unknown, not zero.
+- **Ledger entries are append-only.** Correct with a new entry.
+- **Budget checks hold the account's row lock.** Refreshing HCB tokens holds the connection's row lock, because each refresh token works once.
+- **Never store or log** run input, API keys, or tokens. Add new secrets to `config.Secrets`.
+- **Migrations only go forward.** Add `migrations/NNNN_name.up.sql`; never edit one that was released.
+- Use invented names and `example.com` in tests and docs.

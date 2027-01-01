@@ -69,6 +69,40 @@ func (s *Store) Migrate(ctx context.Context) ([]string, error) {
 	return s.MigrateFS(ctx, migrations.FS)
 }
 
+// Pending lists the embedded migrations that the database does not have yet.
+func (s *Store) Pending(ctx context.Context) ([]string, error) {
+	names, err := fs.Glob(migrations.FS, "*.up.sql")
+	if err != nil {
+		return nil, err
+	}
+	var exists bool
+	if err := s.Pool.QueryRow(ctx, "SELECT to_regclass('schema_migrations') IS NOT NULL").Scan(&exists); err != nil {
+		return nil, err
+	}
+	have := map[string]bool{}
+	if exists {
+		rows, err := s.Pool.Query(ctx, "SELECT version FROM schema_migrations")
+		if err != nil {
+			return nil, err
+		}
+		versions, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range versions {
+			have[v] = true
+		}
+	}
+	var pending []string
+	for _, name := range names {
+		if v := strings.TrimSuffix(name, ".up.sql"); !have[v] {
+			pending = append(pending, v)
+		}
+	}
+	sort.Strings(pending)
+	return pending, nil
+}
+
 // migrationLock is an arbitrary advisory lock key for this service.
 const migrationLock = 7_216_044_901
 

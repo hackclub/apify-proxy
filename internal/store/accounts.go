@@ -70,6 +70,14 @@ func (s *Store) Accounts(ctx context.Context) ([]*Account, error) {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Account, error) { return scanAccount(r) })
 }
 
+// UpdateAccount replaces the settings of an account.
+func (s *Store) UpdateAccount(ctx context.Context, id string, n NewAccount) (*Account, error) {
+	return scanAccount(s.Pool.QueryRow(ctx, `
+		UPDATE accounts SET name = $2, hcb_org_id = nullif($3, ''), spend_limit_micros = $4, run_max_micros = $5, cache_ttl_seconds = $6, updated_at = now()
+		WHERE id = $1 RETURNING `+accountColumns,
+		id, n.Name, n.HCBOrgID, n.SpendLimitMicros, n.RunMaxMicros, n.CacheTTLSeconds))
+}
+
 // SuspendAccount blocks new runs for an account.
 func (s *Store) SuspendAccount(ctx context.Context, id, reason string) error {
 	return s.updateOne(ctx, `UPDATE accounts SET status = 'suspended', suspended_reason = $2, updated_at = now() WHERE id = $1`, id, reason)

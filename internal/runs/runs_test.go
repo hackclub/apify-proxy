@@ -552,3 +552,21 @@ func TestBudgetClampedRunsAreNotShared(t *testing.T) {
 		t.Error("a run cut short by one account's budget would answer others")
 	}
 }
+
+// The start and the reconciler can both attach a run. The slower one holds an
+// old copy of it.
+func TestLateAttachDoesNotUndoProgress(t *testing.T) {
+	e := newEnv(t)
+	a := e.account("Alpha", 50)
+	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: -1} }
+	id := e.start(a)
+	old, err := e.Client.Run(e.ctx, id, 0)
+	old = need(t, old, err)
+	e.fake.Forget(id)
+	e.age(time.Minute)
+	e.check()
+	e.must(e.attach(e.ctx, e.text("SELECT id FROM runs"), old))
+	if p := e.text("SELECT state || ' ' || problem FROM runs"); p != StateFinished+" "+ProblemMissing {
+		t.Errorf("the run is %q again", p)
+	}
+}

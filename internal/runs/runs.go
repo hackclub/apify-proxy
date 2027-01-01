@@ -220,13 +220,21 @@ func (s *Service) InvalidateStorage(ctx context.Context, id string) error {
 // attach links a recorded start to its upstream run.
 func (s *Service) attach(ctx context.Context, rowID string, run *apify.Run) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE runs SET apify_run_id = $2, state = 'running', last_error = ''
-			WHERE id = $1 AND (apify_run_id IS NULL OR apify_run_id = $2)`, rowID, run.ID)
-		if err != nil {
+		var have *string
+		if err := tx.QueryRow(ctx, "SELECT apify_run_id FROM runs WHERE id = $1 FOR UPDATE", rowID).Scan(&have); err != nil {
 			return store.Translate(err)
 		}
-		if tag.RowsAffected() == 0 {
-			return store.ErrConflict
+		if have != nil {
+			if *have != run.ID {
+				return store.ErrConflict
+			}
+			// The start and the reconciler can both get here. The second one may
+			// hold an old copy of the run.
+			return nil
+		}
+		_, err := tx.Exec(ctx, "UPDATE runs SET apify_run_id = $2, state = 'running', last_error = '' WHERE id = $1", rowID, run.ID)
+		if err != nil {
+			return store.Translate(err)
 		}
 		return s.observe(ctx, tx, run)
 	})
