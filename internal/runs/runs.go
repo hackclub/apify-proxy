@@ -108,23 +108,14 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 		if err != nil {
 			return err
 		}
-		spent, err := MonthSpend(ctx, tx, b.payer, "")
-		if err != nil {
-			return err
-		}
-		if p.MaxMicros = min(spec.MaxMicros, b.run, b.month-spent); p.MaxMicros <= 0 {
-			return ErrOverLimit
-		}
 		// Every start with this key holds the same lock on the account, so
 		// concurrent ones cannot both use what is left of the key's limit.
-		left, limited, err := keyLeft(ctx, tx, spec.KeyID, "", true)
+		left, err := room(ctx, tx, b, spec.KeyID)
 		if err != nil {
 			return err
 		}
-		if limited {
-			if p.MaxMicros = min(p.MaxMicros, left); p.MaxMicros <= 0 {
-				return ErrKeyLimit
-			}
+		if p.MaxMicros = min(spec.MaxMicros, left); p.MaxMicros <= 0 {
+			return ErrOverLimit
 		}
 		err = tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token, reserved_micros, payer_org_id)
 			VALUES ($1, $2, $3, $4, 'starting', $5, $6, (SELECT coalesce(hcb_org_id, '') FROM accounts WHERE id = $7)) RETURNING id`,

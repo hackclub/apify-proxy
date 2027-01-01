@@ -40,8 +40,9 @@ func TestSpendLimit(t *testing.T) {
 	if !strings.Contains(r.body, "spend-limit-reached") {
 		t.Errorf("%s", r.body)
 	}
-	// A shared result is free, so the limit does not matter.
-	a.wantCache("HIT", runs1, `{"cached":1}`)
+	// A shared result is free, but finding it takes work.
+	a.want(402, "POST", runs1, `{"cached":1}`)
+	rich.wantCache("HIT", runs1, `{"cached":1}`)
 	e.wantRuns(2)
 }
 

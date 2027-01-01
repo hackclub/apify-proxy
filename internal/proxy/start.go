@@ -95,6 +95,10 @@ const (
 	cacheBypass = "BYPASS"
 )
 
+// maxKeying is how many cache keys are computed at once. Each can take some
+// megabytes for a moment.
+const maxKeying = 4
+
 // plan says how one start uses the cache.
 type plan struct {
 	key         []byte // nil when the result must stay private
@@ -114,7 +118,7 @@ func (p *plan) left() time.Duration {
 	return time.Until(p.until)
 }
 
-func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) plan {
+func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) (plan, error) {
 	p := plan{ttl: h.CacheTTL, description: cacheBypass}
 	if n, err := strconv.ParseFloat(query.Get("waitForFinish"), 64); err == nil && n >= 1 && c.m.Kind == policy.StartRun {
 		p.wait = time.Duration(min(n, 60)) * time.Second
@@ -123,7 +127,7 @@ func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) plan {
 		p.ttl = time.Duration(*s) * time.Second
 	}
 	if p.ttl <= 0 {
-		return p
+		return p, nil
 	}
 	p.read = true
 	for v := range strings.SplitSeq(strings.ToLower(strings.Join(c.r.Header.Values("Cache-Control"), ",")), ",") {
@@ -131,7 +135,7 @@ func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) plan {
 		switch name {
 		case "no-store":
 			p.read = false
-			return p
+			return p, nil
 		case "no-cache":
 			p.read = false
 		case "max-age":
@@ -143,16 +147,35 @@ func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) plan {
 			}
 		}
 	}
-	key, ok := cache.Key(t.cacheID, query, c.r.Header, body, h.MaxBodyBytes)
-	if !ok {
+	key, err := h.cacheKey(c, t, query, body)
+	if err != nil {
+		return p, err
+	}
+	if key == nil {
 		p.read = false
-		return p
+		return p, nil
 	}
 	p.key = key
 	if p.read {
 		p.description = cacheMiss
 	}
-	return p
+	return p, nil
+}
+
+// cacheKey returns nil for a start that cannot be shared. It waits for its
+// turn, which is short, because nobody who has one waits for anything.
+func (h *Handler) cacheKey(c *call, t *target, query url.Values, body []byte) ([]byte, error) {
+	select {
+	case h.keying <- struct{}{}:
+	case <-c.ctx.Done():
+		return nil, c.ctx.Err()
+	}
+	defer func() { <-h.keying }()
+	key, ok := cache.Key(t.cacheID, query, c.r.Header, body, h.MaxBodyBytes)
+	if !ok {
+		return nil, nil
+	}
+	return key, nil
 }
 
 const (
@@ -243,6 +266,11 @@ func (h *Handler) start(c *call) error {
 	if err != nil {
 		return err
 	}
+	// Reading the input and its cache key cost memory and time, so a caller who
+	// cannot start anything does not get that far, not even for a shared result.
+	if err := h.Runs.CheckRoom(c.ctx, c.id.AccountID, c.id.KeyID); err != nil {
+		return startError(err)
+	}
 	body, err := c.body()
 	if err != nil {
 		return err
@@ -252,7 +280,10 @@ func (h *Handler) start(c *call) error {
 		return err
 	}
 	query.Set("maxTotalChargeUsd", money.USD(limit))
-	p := h.plan(c, t, query, body)
+	p, err := h.plan(c, t, query, body)
+	if err != nil {
+		return err
+	}
 	for follows, conflicts := 0, 0; ; {
 		if p.read && follows < maxFollows {
 			result, err := h.fromCache(c, &p)

@@ -6,13 +6,13 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
 
@@ -27,9 +27,14 @@ var ItemParams = []string{"format", "clean", "offset", "limit", "fields", "outpu
 // outputParams shape the answer but not the run.
 var outputParams = append([]string{"waitForFinish", "outputRecordKey"}, ItemParams...)
 
+// MaxInput is the largest decoded input that gets a key. It bounds the memory
+// and the time that a key takes, since a small compressed body can decode to a
+// document of any size.
+const MaxInput = 256 << 10
+
 // Key returns the SHA-256 that identifies equal starts. It reports false when
-// the request cannot be compared safely. Unknown query parameters count as
-// part of the start.
+// the request cannot be compared safely, or when its input is larger than
+// maxDecoded or MaxInput. Unknown query parameters count as part of the start.
 func Key(target string, query url.Values, header http.Header, body []byte, maxDecoded int64) ([]byte, bool) {
 	input, ok := canonicalInput(header, body, maxDecoded)
 	if !ok {
@@ -44,15 +49,21 @@ func Key(target string, query url.Values, header http.Header, body []byte, maxDe
 	h := sha256.New()
 	// Hashes and encoded values contain no zero byte, so parts cannot run
 	// into each other.
-	for _, part := range []string{"v1", url.QueryEscape(target), options.Encode()} {
+	for _, part := range []string{"v2", url.QueryEscape(target), options.Encode()} {
 		_, _ = io.WriteString(h, part+"\x00")
 	}
 	_, _ = h.Write(input)
 	return h.Sum(nil), true
 }
 
-// canonicalInput hashes the input so that equal JSON documents agree.
+// canonicalInput hashes the input so that equal JSON documents agree. It reports
+// false for an input that is too large or that it cannot decode.
 func canonicalInput(header http.Header, body []byte, limit int64) ([]byte, bool) {
+	limit = min(limit, MaxInput)
+	// A stream can hold any number of empty parts, so its own size counts too.
+	if int64(len(body)) > limit || len(header.Values("Content-Encoding")) > 1 {
+		return nil, false
+	}
 	var r io.Reader = bytes.NewReader(body)
 	switch strings.ToLower(strings.TrimSpace(header.Get("Content-Encoding"))) {
 	case "", "identity":
@@ -73,16 +84,11 @@ func canonicalInput(header http.Header, body []byte, limit int64) ([]byte, bool)
 		return nil, false
 	}
 	kind := "raw"
-	contentType := header.Get("Content-Type")
-	media, _, err := mime.ParseMediaType(contentType)
-	if contentType == "" || (err == nil && media == "application/json") {
-		// A decoder replaces invalid UTF-8, which would make different inputs
-		// equal.
-		if doc, ok := canonicalJSON(plain); ok && utf8.Valid(plain) {
-			plain, kind = doc, "json"
-		}
-	} else {
-		kind = "raw " + contentType
+	if !plainJSON(header) {
+		// Whatever else the type says can change what the bytes mean.
+		kind = "raw " + strings.Join(header.Values("Content-Type"), "\n")
+	} else if doc, ok := canonicalJSON(plain); ok {
+		plain, kind = doc, "json"
 	}
 	sum := sha256.New()
 	_, _ = io.WriteString(sum, kind+"\x00")
@@ -90,20 +96,33 @@ func canonicalInput(header http.Header, body []byte, limit int64) ([]byte, bool)
 	return sum.Sum(nil), true
 }
 
-// canonicalJSON sorts object keys and removes spacing. Numbers keep their
-// exact text.
+// plainJSON reports whether the input is declared as JSON in UTF-8, or not at
+// all.
+func plainJSON(header http.Header) bool {
+	values := header.Values("Content-Type")
+	if len(values) == 0 || (len(values) == 1 && values[0] == "") {
+		return true
+	}
+	// Not every server knows the extended form "charset*=".
+	if len(values) > 1 || strings.Contains(values[0], "*") {
+		return false
+	}
+	media, params, err := mime.ParseMediaType(values[0])
+	if err != nil || media != "application/json" {
+		return false
+	}
+	charset, ok := params["charset"]
+	return len(params) == 0 || (len(params) == 1 && ok && strings.EqualFold(charset, "utf-8"))
+}
+
+// canonicalJSON sorts object names, removes spacing and writes each string in
+// one way. Numbers keep their exact text. It refuses what parsers read
+// differently or repair, because unequal documents could then agree: repeated
+// names, surrogates without a partner and invalid UTF-8.
 func canonicalJSON(b []byte) ([]byte, bool) {
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, false
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, false
-	}
-	out, err := json.Marshal(v)
-	return out, err == nil
+	v := jsontext.Value(b).Clone()
+	err := v.Format(jsontext.AllowDuplicateNames(false), jsontext.AllowInvalidUTF8(false), jsontext.ReorderRawObjects(true))
+	return v, err == nil
 }
 
 // useful reports whether dataset items are worth sharing: there is at least

@@ -55,19 +55,23 @@ func TestLimitedKeyOverHTTP(t *testing.T) {
 	}
 }
 
-func TestCacheHitIsFreeForALimitedKey(t *testing.T) {
+func TestCacheHitNeedsSomethingLeft(t *testing.T) {
 	e := newEnv(t)
 	all := e.caller("Alpha")
-	c := all.limited(5_000_000, 0)
+	c := all.limited(10_000_000, 0)
 	const sync = "/v2/acts/actPublic1/run-sync-get-dataset-items"
 	c.want(201, "POST", sync, `{"q":1}`)
-	if _, err := e.store.Pool.Exec(e.ctx, "UPDATE api_keys SET max_spend_micros = 1 WHERE id = $1", c.keyID); err != nil {
-		t.Fatal(err)
-	}
-	// Nothing is left, but an equal request needs nothing.
 	if r := c.want(201, "POST", sync, `{"q":1}`); r.header.Get(cacheHeader) != cacheHit {
 		t.Errorf("%v", r.header)
 	}
+	if n := e.count("SELECT count(*) FROM runs WHERE api_key_id = $1", c.keyID); n != 1 {
+		t.Errorf("the hit was recorded as a run: %d", n)
+	}
+	if _, err := e.store.Pool.Exec(e.ctx, "UPDATE api_keys SET max_spend_micros = 1 WHERE id = $1", c.keyID); err != nil {
+		t.Fatal(err)
+	}
+	// A hit costs nothing, but finding it takes work.
+	c.want(402, "POST", sync, `{"q":1}`)
 	c.want(402, "POST", sync, `{"q":2}`)
 }
 

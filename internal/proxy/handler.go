@@ -48,12 +48,15 @@ type Handler struct {
 	tenants *tenant.Tenants
 	fwd     *forwarder
 	cache   *cache.Cache
+	// keying has a place for each cache key that is being computed.
+	keying chan struct{}
 }
 
 // New returns a Handler.
 func New(o Options) *Handler {
 	return &Handler{Options: o, tenants: &tenant.Tenants{Store: o.Store}, fwd: newForwarder(o.Client, o.Log),
-		cache: &cache.Cache{Store: o.Store, Client: o.Client, Runs: o.Runs}}
+		cache:  &cache.Cache{Store: o.Store, Client: o.Client, Runs: o.Runs},
+		keying: make(chan struct{}, maxKeying)}
 }
 
 // call is one authenticated, allowed request.

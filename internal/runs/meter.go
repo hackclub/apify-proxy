@@ -98,10 +98,14 @@ type budget struct {
 // for the caller's key. Limits from before the lock can be out of date, because
 // whoever held it may have changed them.
 func (s *Service) lockBudget(ctx context.Context, tx pgx.Tx, account, key string) (*budget, error) {
+	return s.readBudget(ctx, tx, account, key, "FOR NO KEY UPDATE")
+}
+
+func (s *Service) readBudget(ctx context.Context, db store.DB, account, key, lock string) (*budget, error) {
 	b := &budget{}
 	var status string
-	err := tx.QueryRow(ctx, `SELECT id::text, status, spend_limit_micros, coalesce(run_max_micros, $2) FROM accounts
-		WHERE id = (SELECT coalesce(pool_id, id) FROM accounts WHERE id = $1) FOR NO KEY UPDATE`, account, s.RunMaxMicros).Scan(&b.payer, &status, &b.month, &b.run)
+	err := db.QueryRow(ctx, `SELECT id::text, status, spend_limit_micros, coalesce(run_max_micros, $2) FROM accounts
+		WHERE id = (SELECT coalesce(pool_id, id) FROM accounts WHERE id = $1) `+lock, account, s.RunMaxMicros).Scan(&b.payer, &status, &b.month, &b.run)
 	if err != nil {
 		return nil, store.Translate(err)
 	}
@@ -112,8 +116,41 @@ func (s *Service) lockBudget(ctx context.Context, tx pgx.Tx, account, key string
 		return b, nil
 	}
 	// A statement of its own, so that it sees what the lock waited for.
-	err = tx.QueryRow(ctx, "SELECT least($2, run_max_micros) FROM api_keys WHERE id = $1", key, b.run).Scan(&b.run)
+	err = db.QueryRow(ctx, "SELECT least($2, run_max_micros) FROM api_keys WHERE id = $1", key, b.run).Scan(&b.run)
 	return b, store.Translate(err)
+}
+
+// room returns the most that a new run may cost, or why there can be none.
+func room(ctx context.Context, db store.DB, b *budget, key string) (int64, error) {
+	spent, err := MonthSpend(ctx, db, b.payer, "")
+	if err != nil {
+		return 0, err
+	}
+	n := min(b.run, b.month-spent)
+	if n <= 0 {
+		return 0, ErrOverLimit
+	}
+	left, limited, err := keyLeft(ctx, db, key, "", true)
+	if err != nil {
+		return 0, err
+	}
+	if limited {
+		if n = min(n, left); n <= 0 {
+			return 0, ErrKeyLimit
+		}
+	}
+	return n, nil
+}
+
+// CheckRoom refuses a caller who has nothing left for a new run, before any
+// work is done for it. It takes no lock, so Begin still decides.
+func (s *Service) CheckRoom(ctx context.Context, account, key string) error {
+	b, err := s.readBudget(ctx, s.Store.Pool, account, key, "")
+	if err != nil {
+		return err
+	}
+	_, err = room(ctx, s.Store.Pool, b, key)
+	return err
 }
 
 // schedule decides when to read a run again, and records its cost when due.
