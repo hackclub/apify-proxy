@@ -49,7 +49,7 @@ func MonthSpend(ctx context.Context, db store.DB, account, except string) (int64
 func lockBudget(ctx context.Context, tx pgx.Tx, account string) (int64, error) {
 	var status string
 	var limit int64
-	err := tx.QueryRow(ctx, "SELECT status, spend_limit_micros FROM accounts WHERE id = $1 FOR UPDATE", account).Scan(&status, &limit)
+	err := tx.QueryRow(ctx, "SELECT status, spend_limit_micros FROM accounts WHERE id = $1 FOR NO KEY UPDATE", account).Scan(&status, &limit)
 	if err != nil {
 		return 0, store.Translate(err)
 	}

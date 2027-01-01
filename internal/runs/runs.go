@@ -199,21 +199,37 @@ func (s *Service) settleStart(ctx context.Context, p *Pending, state, reason str
 	})
 }
 
-// Invalidate stops the cache from sharing a run that its owner changes.
+// Invalidate ends the sharing of a run that its owner changes: the cache
+// forgets it, and accounts that read it through the cache lose access. It has
+// to come before the change.
 func (s *Service) Invalidate(ctx context.Context, apifyRunID string) error {
-	return invalidate(ctx, s.Store.Pool, apifyRunID)
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error { return invalidate(ctx, tx, apifyRunID) })
 }
 
-func invalidate(ctx context.Context, db store.DB, apifyRunID string) error {
-	_, err := db.Exec(ctx, `UPDATE cache_entries SET state = 'dead' WHERE state <> 'dead'
-		AND run_id IN (SELECT id FROM runs WHERE apify_run_id = $1)`, apifyRunID)
-	return err
-}
-
-// InvalidateStorage does the same for the default storages of a run.
+// InvalidateStorage does the same for the run that has this default storage.
 func (s *Service) InvalidateStorage(ctx context.Context, id string) error {
-	_, err := s.Store.Pool.Exec(ctx, `UPDATE cache_entries SET state = 'dead' WHERE state <> 'dead'
-		AND run_id IN (SELECT id FROM runs WHERE dataset_id = $1 OR store_id = $1)`, id)
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error { return unshare(ctx, tx, "dataset_id = $1 OR store_id = $1", id) })
+}
+
+func invalidate(ctx context.Context, tx pgx.Tx, apifyRunID string) error {
+	return unshare(ctx, tx, "apify_run_id = $1", apifyRunID)
+}
+
+func unshare(ctx context.Context, tx pgx.Tx, which, arg string) error {
+	// The new version rejects hits that were found but not used yet.
+	rows, err := tx.Query(ctx, `UPDATE runs r SET result_version = result_version + 1 WHERE (`+which+`)
+		AND (EXISTS (SELECT 1 FROM cache_entries WHERE run_id = r.id) OR EXISTS (SELECT 1 FROM resource_grants WHERE cached_run = r.id)) RETURNING id::text`, arg)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "UPDATE cache_entries SET state = 'dead' WHERE state <> 'dead' AND run_id = ANY ($1::uuid[])", ids); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "DELETE FROM resource_grants WHERE cached_run = ANY ($1::uuid[])", ids)
 	return err
 }
 
@@ -321,7 +337,7 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var status string
 		err := tx.QueryRow(ctx, `SELECT a.status FROM runs r JOIN accounts a ON a.id = r.account_id
-			WHERE r.apify_run_id = $1 FOR UPDATE`, apifyRunID).Scan(&status)
+			WHERE r.apify_run_id = $1 FOR UPDATE OF r`, apifyRunID).Scan(&status)
 		if err != nil {
 			return store.Translate(err)
 		}

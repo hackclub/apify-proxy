@@ -278,5 +278,5 @@ func (s *server) addGrant(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return object{"resource_id": id}, tenant.Grant(r.Context(), s.Store.Pool, a.ID, in.Kind, id, nil)
+	return object{"resource_id": id}, tenant.Grant(r.Context(), s.Store.Pool, a.ID, in.Kind, id)
 }

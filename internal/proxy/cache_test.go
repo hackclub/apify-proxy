@@ -187,7 +187,7 @@ func TestStaleEntriesAreDropped(t *testing.T) {
 func TestPrivateActorCacheNeedsAGrant(t *testing.T) {
 	e := newEnv(t)
 	a, b := e.caller("Alpha"), e.caller("Beta")
-	if err := tenant.Grant(e.ctx, e.store.Pool, a.account, tenant.GrantActor, "actPrivate1", nil); err != nil {
+	if err := tenant.Grant(e.ctx, e.store.Pool, a.account, tenant.GrantActor, "actPrivate1"); err != nil {
 		t.Fatal(err)
 	}
 	a.wantCache("MISS", "/v2/acts/actPrivate1/runs", "{}")

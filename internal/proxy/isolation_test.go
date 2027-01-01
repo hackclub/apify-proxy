@@ -180,7 +180,7 @@ func TestPrivateActorsAndTasksNeedAGrant(t *testing.T) {
 		t.Errorf("%v", items)
 	}
 	for kind, id := range map[string]string{tenant.GrantActor: "actPrivate1", tenant.GrantTask: "task1"} {
-		if err := tenant.Grant(e.ctx, e.store.Pool, a.account, kind, id, nil); err != nil {
+		if err := tenant.Grant(e.ctx, e.store.Pool, a.account, kind, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -195,9 +195,8 @@ func TestReadGrants(t *testing.T) {
 	e := newEnv(t)
 	a, b := e.caller("Alpha"), e.caller("Beta")
 	run := a.adopt(e.fake.Start("actPublic1", "", "0.02"))
-	soon := time.Now().Add(time.Hour)
 	for kind, id := range map[string]string{"run": run.ID, "dataset": run.Dataset, "key-value-store": run.Store} {
-		if err := tenant.Grant(e.ctx, e.store.Pool, b.account, kind, id, &soon); err != nil {
+		if err := tenant.Grant(e.ctx, e.store.Pool, b.account, kind, id); err != nil {
 			t.Fatal(err)
 		}
 	}

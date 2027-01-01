@@ -208,7 +208,7 @@ type cacheResult int
 const (
 	cacheEmpty    cacheResult = iota // nothing to share
 	cacheAnswered                    // the response was sent
-	cacheFailed                      // the shared run failed while we waited
+	cacheFailed                      // the shared run failed or changed while we waited
 )
 
 // fromCache answers from a shared run if it can.
@@ -237,7 +237,11 @@ func (h *Handler) fromCache(c *call, p *plan, query url.Values, deadline time.Ti
 		}
 		hit.Run = run
 	}
-	if err := h.cache.Use(c.ctx, c.id, hit, p.ttl); err != nil {
+	err = h.cache.Use(c.ctx, c.id, hit, p.ttl)
+	if errors.Is(err, cache.ErrStale) {
+		return cacheFailed, nil
+	}
+	if err != nil {
 		return cacheEmpty, err
 	}
 	c.w.Header().Set(cacheHeader, cacheHit)

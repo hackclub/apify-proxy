@@ -265,7 +265,7 @@ func TestStartAccess(t *testing.T) {
 	a.want(404, "POST", "/v2/acts/missing/runs", "{}")
 	a.want(404, "POST", "/v2/actor-tasks/task1/runs", "{}")
 	a.want(413, "POST", "/v2/acts/actPublic1/runs", `"`+strings.Repeat("x", 1<<20)+`"`)
-	if err := tenant.Grant(e.ctx, e.store.Pool, a.account, tenant.GrantTask, "task1", nil); err != nil {
+	if err := tenant.Grant(e.ctx, e.store.Pool, a.account, tenant.GrantTask, "task1"); err != nil {
 		t.Fatal(err)
 	}
 	a.want(201, "POST", "/v2/actor-tasks/shared~saved/runs", "{}")

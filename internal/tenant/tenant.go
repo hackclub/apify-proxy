@@ -46,13 +46,18 @@ func (t *Tenants) Granted(ctx context.Context, account, kind, id string) (bool, 
 	return ok, err
 }
 
-// Grant gives read access until expires, or for good when expires is nil. An
-// existing grant is never shortened.
-func Grant(ctx context.Context, db store.DB, account, kind, id string, expires *time.Time) error {
-	_, err := db.Exec(ctx, `INSERT INTO resource_grants AS g (account_id, kind, resource_id, expires_at) VALUES ($1, $2, $3, $4)
-		ON CONFLICT (account_id, kind, resource_id) DO UPDATE SET expires_at =
-			CASE WHEN g.expires_at IS NULL OR excluded.expires_at IS NULL THEN NULL
-			     ELSE greatest(g.expires_at, excluded.expires_at) END`, account, kind, id, expires)
+// Grant gives read access for good.
+func Grant(ctx context.Context, db store.DB, account, kind, id string) error {
+	_, err := db.Exec(ctx, `INSERT INTO resource_grants (account_id, kind, resource_id) VALUES ($1, $2, $3)
+		ON CONFLICT (account_id, kind, resource_id, cached_run) DO NOTHING`, account, kind, id)
+	return store.Translate(err)
+}
+
+// GrantCached gives read access to part of a cached result until expires or
+// until the result changes. It never shortens a grant.
+func GrantCached(ctx context.Context, db store.DB, account, kind, id, run string, expires time.Time) error {
+	_, err := db.Exec(ctx, `INSERT INTO resource_grants AS g (account_id, kind, resource_id, cached_run, expires_at) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (account_id, kind, resource_id, cached_run) DO UPDATE SET expires_at = greatest(g.expires_at, excluded.expires_at)`, account, kind, id, run, expires)
 	return store.Translate(err)
 }
 

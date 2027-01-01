@@ -37,9 +37,13 @@ type Cache struct {
 // Hit is a run that answers a request. It may still be running.
 type Hit struct {
 	row      string
+	version  int64
 	Run      *apify.Run
 	Response *apify.Response
 }
+
+// ErrStale reports a hit whose run changed after it was found.
+var ErrStale = errors.New("the shared run has changed")
 
 // Find returns a hit that is at most ttl old, or nil. It asks upstream every
 // time, because the run or its dataset may have been deleted since.
@@ -54,11 +58,12 @@ func (c *Cache) Find(ctx context.Context, key []byte, ttl time.Duration) (*Hit, 
 		var entry, row, entryState, runState string
 		var runID *string
 		var stale bool
-		err := c.Store.Pool.QueryRow(ctx, `SELECT e.id, e.state, r.id, r.state, r.apify_run_id, r.created_at < now() - make_interval(secs => $3)
+		var version int64
+		err := c.Store.Pool.QueryRow(ctx, `SELECT e.id, e.state, r.id, r.state, r.apify_run_id, r.created_at < now() - make_interval(secs => $3), r.result_version
 			FROM cache_entries e JOIN runs r ON r.id = e.run_id
 			WHERE e.key = $1 AND ((e.state = 'pending' AND NOT $4) OR (e.state = 'ready' AND r.finished_at > now() - make_interval(secs => $2)))
 			ORDER BY e.created_at DESC LIMIT 1`, key, ttl.Seconds(), startStale.Seconds(), onlyReady).
-			Scan(&entry, &entryState, &row, &runState, &runID, &stale)
+			Scan(&entry, &entryState, &row, &runState, &runID, &stale, &version)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if !onlyReady || inFlight != nil {
 				return inFlight, nil
@@ -97,7 +102,7 @@ func (c *Cache) Find(ctx context.Context, key []byte, ttl time.Duration) (*Hit, 
 			}
 			continue
 		}
-		hit.row = row
+		hit.row, hit.version = row, version
 		if !hit.Run.Terminal() {
 			onlyReady, inFlight = true, hit
 			continue
@@ -162,11 +167,17 @@ func (c *Cache) check(ctx context.Context, runID string) (*Hit, error) {
 	return hit, nil
 }
 
-// Use records a served hit and lets the account read the shared run.
+// Use records a served hit and lets the account read the shared run. It fails
+// with ErrStale when the run has changed since Find.
 func (c *Cache) Use(ctx context.Context, id *store.Identity, hit *Hit, ttl time.Duration) error {
 	return c.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var owner string
-		if err := tx.QueryRow(ctx, "SELECT account_id FROM runs WHERE id = $1", hit.row).Scan(&owner); err != nil {
+		// The lock makes a change wait, so that it also ends these grants.
+		err := tx.QueryRow(ctx, "SELECT account_id FROM runs WHERE id = $1 AND result_version = $2 FOR SHARE", hit.row, hit.version).Scan(&owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
 			return err
 		}
 		if owner != id.AccountID {
@@ -176,12 +187,12 @@ func (c *Cache) Use(ctx context.Context, id *store.Identity, hit *Hit, ttl time.
 				{policy.Dataset, hit.Run.DefaultDatasetID},
 				{policy.KeyValueStore, hit.Run.DefaultKeyValueStoreID},
 			} {
-				if err := tenant.Grant(ctx, tx, id.AccountID, g[0], g[1], &expires); err != nil {
+				if err := tenant.GrantCached(ctx, tx, id.AccountID, g[0], g[1], hit.row, expires); err != nil {
 					return err
 				}
 			}
 		}
-		_, err := tx.Exec(ctx, "INSERT INTO cache_events (account_id, api_key_id, run_id) VALUES ($1, $2, $3)", id.AccountID, id.KeyID, hit.row)
+		_, err = tx.Exec(ctx, "INSERT INTO cache_events (account_id, api_key_id, run_id) VALUES ($1, $2, $3)", id.AccountID, id.KeyID, hit.row)
 		return err
 	})
 }
