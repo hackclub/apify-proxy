@@ -86,7 +86,8 @@ func NextMonth(ctx context.Context, db store.DB) (time.Time, error) {
 	return t, err
 }
 
-// budget is what a locked paying account allows at the moment.
+// budget is what a paying account allows at the moment. It can change at once
+// unless lockBudget read it.
 type budget struct {
 	payer string
 	month int64
@@ -101,6 +102,8 @@ func (s *Service) lockBudget(ctx context.Context, tx pgx.Tx, account, key string
 	return s.readBudget(ctx, tx, account, key, "FOR NO KEY UPDATE")
 }
 
+// readBudget reads the same limits with a locking clause, or without a lock when
+// that is empty.
 func (s *Service) readBudget(ctx context.Context, db store.DB, account, key, lock string) (*budget, error) {
 	b := &budget{}
 	var status string

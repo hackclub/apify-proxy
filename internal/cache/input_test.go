@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"fmt"
+	"io"
 	"net/http"
 	"runtime"
 	"strings"
@@ -112,10 +113,7 @@ func TestRepeatedHeadersAreKeptApart(t *testing.T) {
 	}
 }
 
-func repeated(part string, size int, encode func(*bytes.Buffer) interface {
-	Write([]byte) (int, error)
-	Close() error
-}) []byte {
+func repeated(part string, size int, encode func(io.Writer) io.WriteCloser) []byte {
 	var b bytes.Buffer
 	w := encode(&b)
 	chunk := bytes.Repeat([]byte(part), 1+(1<<16)/len(part))
@@ -128,15 +126,10 @@ func repeated(part string, size int, encode func(*bytes.Buffer) interface {
 	return b.Bytes()
 }
 
-type encoder = interface {
-	Write([]byte) (int, error)
-	Close() error
-}
+func gzipTo(w io.Writer) io.WriteCloser { return gzip.NewWriter(w) }
 
-func gzipTo(b *bytes.Buffer) encoder { return gzip.NewWriter(b) }
-
-func brotliTo(b *bytes.Buffer) encoder {
-	return brotli.NewWriterOptions(b, brotli.WriterOptions{Quality: 5, LGWin: 24})
+func brotliTo(w io.Writer) io.WriteCloser {
+	return brotli.NewWriterOptions(w, brotli.WriterOptions{Quality: 5, LGWin: 24})
 }
 
 // Everything allocated along the way counts here, so the heap is never larger.
