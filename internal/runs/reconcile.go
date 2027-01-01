@@ -52,12 +52,13 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		return err
 	}
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		// This comes first, because accounts are locked before their runs.
+		if err := adoptChildren(ctx, tx); err != nil {
+			return err
+		}
 		// A complete list without the run means that it never started.
 		if _, err := tx.Exec(ctx, `UPDATE runs SET state = 'start_failed', last_error = 'Apify has no such run'
 			WHERE state = 'uncertain' AND created_at < $1`, began.Add(-absentAfter)); err != nil {
-			return err
-		}
-		if err := adoptChildren(ctx, tx); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, "UPDATE reconcile_cursor SET covered_until = greatest(covered_until, $1)", began)
@@ -203,7 +204,7 @@ const insertAdopted = `INSERT INTO runs (account_id, api_key_id, apify_run_id, a
 // the same runs in a different order, or miss a parent that another one is
 // adopting. It comes before the lock on an account.
 func lockAdoption(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('adopt child runs'))")
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('adopt child runs', 0))")
 	return err
 }
 

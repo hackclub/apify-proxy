@@ -546,3 +546,33 @@ func TestAdoptionsSeeEachOther(t *testing.T) {
 		t.Errorf("the grandchild belongs to %s", got)
 	}
 }
+
+// Whoever changes an organization locks the account and then its runs. Reconcile
+// must not hold a run while it waits for the account.
+func TestReconcileLocksAccountsBeforeRuns(t *testing.T) {
+	e := newEnv(t)
+	a := e.account("Alpha", 1000)
+	e.running()
+	parent := e.start(a)
+	lost := e.begin(a)
+	e.exec("UPDATE runs SET state = 'uncertain', created_at = now() - interval '1 hour' WHERE id = $1", lost.ID)
+	// The child was seen before its parent was known, so only the end of
+	// Reconcile adopts it.
+	e.exec("INSERT INTO unattributed_runs (apify_run_id, actor_id, parent_run_id) VALUES ('runChild', 'actPublic2', $1)", parent)
+	done := make(chan error, 1)
+	e.must(e.Store.InTx(e.ctx, func(tx pgx.Tx) error {
+		if _, err := store.LockAccount(e.ctx, tx, a.AccountID); err != nil {
+			return err
+		}
+		go func() { done <- e.Reconcile(e.ctx) }()
+		e.waitForLock()
+		return e.Attribute(e.ctx, tx, a.AccountID, false, "")
+	}))
+	e.must(<-done)
+	if got := e.owner("runChild"); got != a.AccountID {
+		t.Errorf("the child belongs to %s", got)
+	}
+	if got := e.text("SELECT state FROM runs WHERE id = $1", lost.ID); got != StateStartFailed {
+		t.Errorf("the lost start is %s", got)
+	}
+}
