@@ -129,6 +129,9 @@ func (w *world) try(method, path, body string) (int, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
+	if r == nil {
+		return 0, "", io.ErrUnexpectedEOF
+	}
 	defer r.Body.Close()
 	b, err := io.ReadAll(r.Body)
 	return r.StatusCode, string(b), err

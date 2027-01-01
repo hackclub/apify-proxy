@@ -389,7 +389,7 @@ func (h *Handler) observe(ctx context.Context, b *apify.Response) {
 	}
 }
 
-// await polls a run until it ends or ctx does.
+// await polls a run until it ends or ctx does. It always returns the last copy.
 func (h *Handler) await(ctx context.Context, run *apify.Run) (*apify.Run, error) {
 	for !run.Terminal() {
 		left := time.Minute
@@ -400,10 +400,10 @@ func (h *Handler) await(ctx context.Context, run *apify.Run) (*apify.Run, error)
 		pause := 100 * time.Millisecond
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return run, ctx.Err()
 			}
 			if ue, ok := errors.AsType[*apify.Error](err); ok && ue.Status/100 == 4 && ue.Status != http.StatusTooManyRequests && ue.Status != http.StatusRequestTimeout {
-				return nil, err
+				return run, err
 			}
 			h.Log.Warn("polling a run failed; trying again", "apify_run", run.ID, "err", err)
 			pause = time.Second
@@ -412,7 +412,7 @@ func (h *Handler) await(ctx context.Context, run *apify.Run) (*apify.Run, error)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return run, ctx.Err()
 		case <-time.After(pause):
 		}
 	}

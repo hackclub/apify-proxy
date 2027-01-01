@@ -244,7 +244,7 @@ func (b *Billing) record(ctx context.Context, t *transfer, sent *hcb.Transfer, e
 		wrong = t.mismatch(sent)
 	}
 	switch {
-	case wrong != "":
+	case sent != nil && wrong != "":
 		log.Error("HCB reports a different transfer than the one sent", "hcb_transfer", sent.ID, "difference", wrong)
 		return StateUnknown, b.unknown(ctx, t.id, "HCB reports "+wrong+".", "HCB answered with "+wrong+". Check the parent's ledger.")
 	case err == nil && sent != nil && sent.Dead():
