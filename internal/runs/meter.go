@@ -29,14 +29,18 @@ const (
 	ProblemMissing = "The run no longer exists at Apify and its cost is unknown."
 )
 
+// Spend is an SQL expression over the table runs: what a run has cost or may
+// still cost. Only a final cost is below what was reserved or seen before.
+const Spend = `CASE
+	WHEN state = 'start_failed' THEN 0
+	WHEN state = 'finished' AND cost_micros IS NOT NULL THEN cost_micros
+	ELSE greatest(reserved_micros, observed_micros, cost_micros) END`
+
 // MonthSpend returns what an account has spent this UTC month plus what its
 // open runs may still cost. It leaves out the run row in except.
 func MonthSpend(ctx context.Context, db store.DB, account, except string) (int64, error) {
 	var n int64
-	err := db.QueryRow(ctx, `SELECT coalesce(sum(CASE
-			WHEN state = 'start_failed' THEN 0
-			WHEN state = 'finished' AND cost_micros IS NOT NULL THEN cost_micros
-			ELSE greatest(reserved_micros, cost_micros) END), 0)::bigint
+	err := db.QueryRow(ctx, `SELECT coalesce(sum(`+Spend+`), 0)::bigint
 		FROM runs WHERE account_id = $1 AND counted_at >= date_trunc('month', now(), 'UTC') AND id::text <> $2`, account, except).Scan(&n)
 	return n, err
 }
@@ -56,7 +60,8 @@ func lockBudget(ctx context.Context, tx pgx.Tx, account string) (int64, error) {
 }
 
 // schedule decides when to read a run again, and records its cost when due.
-func (s *Service) schedule(ctx context.Context, tx pgx.Tx, row, account string, run *apify.Run, finished *time.Time) error {
+// Only the worker may put a check off, since it does the work of the check.
+func (s *Service) schedule(ctx context.Context, tx pgx.Tx, row, account string, run *apify.Run, finished *time.Time, worker bool) error {
 	now := time.Now()
 	var reopened *time.Time
 	if err := tx.QueryRow(ctx, "SELECT reopened_at FROM runs WHERE id = $1", row).Scan(&reopened); err != nil {
@@ -68,8 +73,7 @@ func (s *Service) schedule(ctx context.Context, tx pgx.Tx, row, account string, 
 		finished = reopened
 	}
 	if finished == nil {
-		_, err := tx.Exec(ctx, "UPDATE runs SET check_at = $2, problem = '' WHERE id = $1", row, now.Add(s.PollEvery))
-		return err
+		return recheck(ctx, tx, row, now.Add(s.PollEvery), worker)
 	}
 	stage := 0
 	for stage < len(s.SettleDelays) && !finished.Add(s.SettleDelays[stage]).After(now) {
@@ -84,13 +88,17 @@ func (s *Service) schedule(ctx context.Context, tx pgx.Tx, row, account string, 
 		cost, err := run.CostMicros()
 		if err != nil {
 			s.Log.Warn("run has no usable cost yet", "apify_run", run.ID, "err", err)
-			at := now.Add(costRetry)
-			next = &at
+			return recheck(ctx, tx, row, now.Add(costRetry), worker)
 		} else if err := setCost(ctx, tx, row, account, cost); err != nil {
 			return err
 		}
 	}
 	_, err := tx.Exec(ctx, "UPDATE runs SET check_at = $2, problem = '' WHERE id = $1", row, next)
+	return err
+}
+
+func recheck(ctx context.Context, tx pgx.Tx, row string, at time.Time, worker bool) error {
+	_, err := tx.Exec(ctx, "UPDATE runs SET check_at = CASE WHEN $3 THEN $2 ELSE least(check_at, $2) END, problem = '' WHERE id = $1", row, at, worker)
 	return err
 }
 
@@ -110,7 +118,7 @@ func setCost(ctx context.Context, tx pgx.Tx, row, account string, cost int64) er
 			return err
 		}
 	}
-	_, err := tx.Exec(ctx, "UPDATE runs SET cost_micros = $2 WHERE id = $1", row, cost)
+	_, err := tx.Exec(ctx, "UPDATE runs SET cost_micros = $2, observed_micros = $2 WHERE id = $1", row, cost)
 	return err
 }
 
@@ -187,7 +195,7 @@ func (s *Service) check(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.Observe(ctx, run); err != nil {
+	if err := s.record(ctx, run, true); err != nil {
 		return err
 	}
 	if run.Terminal() {
@@ -290,7 +298,7 @@ func (s *Service) Resurrect(ctx context.Context, apifyRunID string, runMax, requ
 			return err
 		}
 		var cost int64
-		if err := tx.QueryRow(ctx, "SELECT coalesce(cost_micros, 0) FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT greatest(cost_micros, observed_micros) FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost); err != nil {
 			return err
 		}
 		others, err := MonthSpend(ctx, tx, account, row)

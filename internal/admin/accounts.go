@@ -6,6 +6,7 @@ import (
 
 	"github.com/hackclub/apify-proxy/internal/apify"
 	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/runs"
 	"github.com/hackclub/apify-proxy/internal/store"
 	"github.com/hackclub/apify-proxy/internal/tenant"
 )
@@ -13,8 +14,7 @@ import (
 const accountSQL = `SELECT a.id::text, a.name, coalesce(a.hcb_org_id, '') AS hcb_org_id, a.status, a.suspended_reason, a.spend_limit_micros, a.run_max_micros,
 	a.cache_ttl_seconds, a.created_at,
 	(SELECT coalesce(sum(amount_micros), 0)::bigint FROM ledger_entries WHERE account_id = a.id) AS balance_micros,
-	(SELECT coalesce(sum(CASE WHEN state = 'start_failed' THEN 0 WHEN state = 'finished' AND cost_micros IS NOT NULL THEN cost_micros
-		ELSE greatest(reserved_micros, cost_micros) END), 0)::bigint
+	(SELECT coalesce(sum(` + runs.Spend + `), 0)::bigint
 		FROM runs WHERE account_id = a.id AND counted_at >= date_trunc('month', now(), 'UTC')) AS month_spend_micros,
 	(SELECT count(*) FROM runs WHERE account_id = a.id AND state <> 'start_failed') AS runs,
 	(SELECT count(*) FROM cache_events WHERE account_id = a.id) AS cache_hits,

@@ -62,6 +62,8 @@ type Server struct {
 	storages map[string]*Storage
 	requests []Request
 
+	// HideEnd leaves finishedAt out of run objects.
+	HideEnd bool
 	// Plan chooses the outcome of a new run.
 	Plan func(actor string, body []byte) Outcome
 	// Intercept runs first. Returning true means it answered.
@@ -416,6 +418,9 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, seg []string) {
 			}
 		}
 		js, done := run.JSON(), run.Finished != nil
+		if s.HideEnd {
+			js["finishedAt"] = nil
+		}
 		s.mu.Unlock()
 		if done || seg[3] != "" || time.Now().After(deadline) || r.Context().Err() != nil {
 			data(w, 200, js)

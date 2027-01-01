@@ -236,23 +236,29 @@ func (s *Service) attach(ctx context.Context, rowID string, run *apify.Run) erro
 		if err != nil {
 			return store.Translate(err)
 		}
-		return s.observe(ctx, tx, run)
+		return s.observe(ctx, tx, run, false)
 	})
 }
 
-// Observe updates the record from a run object that upstream returned.
+// Observe updates the record from a run object that upstream returned. It
+// never puts off the worker's next check.
 func (s *Service) Observe(ctx context.Context, run *apify.Run) error {
-	ctx, cancel := detach(ctx, 15*time.Second)
-	defer cancel()
-	return s.Store.InTx(ctx, func(tx pgx.Tx) error { return s.observe(ctx, tx, run) })
+	return s.record(ctx, run, false)
 }
 
-func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run) error {
+func (s *Service) record(ctx context.Context, run *apify.Run, worker bool) error {
+	ctx, cancel := detach(ctx, 15*time.Second)
+	defer cancel()
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error { return s.observe(ctx, tx, run, worker) })
+}
+
+func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker bool) error {
 	if err := run.Validate(); err != nil {
 		return err
 	}
 	var row, account, state string
-	err := tx.QueryRow(ctx, "SELECT id, account_id, state FROM runs WHERE apify_run_id = $1 FOR UPDATE", run.ID).Scan(&row, &account, &state)
+	var ended *time.Time
+	err := tx.QueryRow(ctx, "SELECT id, account_id, state, finished_at FROM runs WHERE apify_run_id = $1 FOR UPDATE", run.ID).Scan(&row, &account, &state, &ended)
 	if err != nil {
 		return store.Translate(err)
 	}
@@ -261,10 +267,19 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run) error 
 	if run.Terminal() {
 		next = StateFinished
 		finished = run.FinishedAt
+		if finished == nil && state == StateFinished {
+			// Counting from the first sight of the end lets the bill settle.
+			// Starting the run again clears it.
+			finished = ended
+		}
 		if finished == nil {
 			now := time.Now()
 			finished = &now
 		}
+	}
+	var seen int64 // the cost of a running run is best effort
+	if n, err := run.CostMicros(); err == nil {
+		seen = n
 	}
 	snapshot, err := json.Marshal(tenant.RunSnapshot(run))
 	if err != nil {
@@ -272,12 +287,12 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run) error 
 	}
 	_, err = tx.Exec(ctx, `UPDATE runs SET state = $2, apify_status = $3, snapshot = $4,
 			actor_id = coalesce(nullif($5, ''), actor_id), dataset_id = $6, store_id = $7, queue_id = $8,
-			started_at = coalesce($9, started_at, now()), finished_at = $10 WHERE id = $1`,
-		row, next, run.Status, snapshot, run.ActID, run.DefaultDatasetID, run.DefaultKeyValueStoreID, run.DefaultRequestQueueID, run.StartedAt, finished)
+			started_at = coalesce($9, started_at, now()), finished_at = $10, observed_micros = greatest(observed_micros, $11) WHERE id = $1`,
+		row, next, run.Status, snapshot, run.ActID, run.DefaultDatasetID, run.DefaultKeyValueStoreID, run.DefaultRequestQueueID, run.StartedAt, finished, seen)
 	if err != nil {
 		return err
 	}
-	if err := s.schedule(ctx, tx, row, account, run, finished); err != nil {
+	if err := s.schedule(ctx, tx, row, account, run, finished, worker); err != nil {
 		return err
 	}
 	if state == StateFinished || run.DefaultDatasetID == "" {
