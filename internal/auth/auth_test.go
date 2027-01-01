@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"apify-proxy/internal/auth"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/auth"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/testdb"
 )
 
 func TestCredentialAndQuery(t *testing.T) {

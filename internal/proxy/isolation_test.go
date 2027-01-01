@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
 func TestAuthentication(t *testing.T) {

@@ -12,9 +12,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/policy"
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/policy"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 // Access is what an account may do with a run or storage.

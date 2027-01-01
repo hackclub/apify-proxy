@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/fakeapify"
-	"apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/fakeapify"
+	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
 func (e *env) runState(apifyID string) (state, status string) {

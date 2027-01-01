@@ -16,7 +16,7 @@ import (
 	"os"
 	"time"
 
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 func main() {

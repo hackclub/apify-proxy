@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/config"
-	"apify-proxy/internal/fakeapify"
-	"apify-proxy/internal/fakehcb"
-	"apify-proxy/internal/logx"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/config"
+	"github.com/hackclub/apify-proxy/internal/fakeapify"
+	"github.com/hackclub/apify-proxy/internal/fakehcb"
+	"github.com/hackclub/apify-proxy/internal/logx"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/testdb"
 )
 
 const password = "admin-password-example"

@@ -10,7 +10,7 @@ import (
 	"net/http/httputil"
 	"slices"
 
-	"apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/apify"
 )
 
 // forwarder streams a request to Apify and the response back, unchanged

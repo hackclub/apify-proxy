@@ -11,9 +11,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"apify-proxy/internal/hcb"
-	"apify-proxy/internal/secret"
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/hcb"
+	"github.com/hackclub/apify-proxy/internal/secret"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 // Purpose says what a connection is for.

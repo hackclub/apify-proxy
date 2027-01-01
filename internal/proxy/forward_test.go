@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/apify"
 )
 
 const upstreamToken = "upstream-token-example"

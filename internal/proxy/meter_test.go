@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/fakeapify"
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/fakeapify"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 func TestChargeLimit(t *testing.T) {

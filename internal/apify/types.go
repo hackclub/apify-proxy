@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/money"
 )
 
 // Run statuses that matter here.

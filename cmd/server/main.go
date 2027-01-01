@@ -15,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
-	"apify-proxy/internal/app"
-	"apify-proxy/internal/config"
-	"apify-proxy/internal/logx"
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/app"
+	"github.com/hackclub/apify-proxy/internal/config"
+	"github.com/hackclub/apify-proxy/internal/logx"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 func main() {

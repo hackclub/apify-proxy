@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/fakeapify"
+	"github.com/hackclub/apify-proxy/internal/fakeapify"
 )
 
 func (e *env) intercept(f func(w http.ResponseWriter, r *http.Request) bool) {

@@ -12,11 +12,11 @@ import (
 	"sync"
 	"testing"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/fakeapify"
-	"apify-proxy/internal/logx"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/fakeapify"
+	"github.com/hackclub/apify-proxy/internal/logx"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/testdb"
 )
 
 type syncBuffer struct {

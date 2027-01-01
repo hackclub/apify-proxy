@@ -16,14 +16,14 @@ import (
 	"strings"
 	"time"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/auth"
-	"apify-proxy/internal/cache"
-	"apify-proxy/internal/logx"
-	"apify-proxy/internal/policy"
-	"apify-proxy/internal/runs"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/auth"
+	"github.com/hackclub/apify-proxy/internal/cache"
+	"github.com/hackclub/apify-proxy/internal/logx"
+	"github.com/hackclub/apify-proxy/internal/policy"
+	"github.com/hackclub/apify-proxy/internal/runs"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
 // Options configures a Handler.

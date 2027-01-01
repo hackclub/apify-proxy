@@ -14,16 +14,16 @@ import (
 	"sync"
 	"time"
 
-	"apify-proxy/internal/admin"
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/billing"
-	"apify-proxy/internal/config"
-	"apify-proxy/internal/hcb"
-	"apify-proxy/internal/logx"
-	"apify-proxy/internal/proxy"
-	"apify-proxy/internal/runs"
-	"apify-proxy/internal/secret"
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/admin"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/billing"
+	"github.com/hackclub/apify-proxy/internal/config"
+	"github.com/hackclub/apify-proxy/internal/hcb"
+	"github.com/hackclub/apify-proxy/internal/logx"
+	"github.com/hackclub/apify-proxy/internal/proxy"
+	"github.com/hackclub/apify-proxy/internal/runs"
+	"github.com/hackclub/apify-proxy/internal/secret"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 // App is the whole service except its listener.

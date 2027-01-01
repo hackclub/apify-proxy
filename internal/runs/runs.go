@@ -14,12 +14,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/money"
-	"apify-proxy/internal/policy"
-	"apify-proxy/internal/secret"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/policy"
+	"github.com/hackclub/apify-proxy/internal/secret"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
 // Run states in the database.

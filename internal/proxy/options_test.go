@@ -4,9 +4,9 @@ import (
 	"log/slog"
 	"time"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/runs"
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/runs"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 func testOptions(s *store.Store, c *apify.Client, log *slog.Logger) Options {

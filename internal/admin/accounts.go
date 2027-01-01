@@ -4,10 +4,10 @@ import (
 	"net/http"
 	"strings"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/money"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
 const accountSQL = `SELECT a.id::text, a.name, coalesce(a.hcb_org_id, '') AS hcb_org_id, a.status, a.suspended_reason, a.spend_limit_micros, a.run_max_micros,

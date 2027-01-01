@@ -12,7 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/store"
 )
 
 // URL creates an empty database and returns its connection string. The

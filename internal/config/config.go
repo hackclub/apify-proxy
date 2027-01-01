@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/money"
 )
 
 // Config holds every setting of the service.

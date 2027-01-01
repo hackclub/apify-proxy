@@ -7,8 +7,8 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/testdb"
 )
 
 func open(t *testing.T) *store.Store {

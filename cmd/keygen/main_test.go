@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/testdb"
 )
 
 func TestKeygen(t *testing.T) {

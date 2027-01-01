@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/fakehcb"
+	"github.com/hackclub/apify-proxy/internal/fakehcb"
 )
 
 func TestMalformedLedgerIsNoEvidence(t *testing.T) {

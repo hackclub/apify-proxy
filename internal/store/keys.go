@@ -6,7 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"apify-proxy/internal/secret"
+	"github.com/hackclub/apify-proxy/internal/secret"
 )
 
 // APIKey describes a key without revealing it.

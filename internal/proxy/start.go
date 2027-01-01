@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/cache"
-	"apify-proxy/internal/money"
-	"apify-proxy/internal/policy"
-	"apify-proxy/internal/runs"
-	"apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/cache"
+	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/policy"
+	"github.com/hackclub/apify-proxy/internal/runs"
+	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
 // startOptions are query parameters of a start. They mean nothing, or

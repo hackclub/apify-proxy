@@ -14,12 +14,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"apify-proxy/internal/fakehcb"
-	"apify-proxy/internal/hcb"
-	"apify-proxy/internal/logx"
-	"apify-proxy/internal/secret"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/fakehcb"
+	"github.com/hackclub/apify-proxy/internal/hcb"
+	"github.com/hackclub/apify-proxy/internal/logx"
+	"github.com/hackclub/apify-proxy/internal/secret"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/testdb"
 )
 
 type env struct {

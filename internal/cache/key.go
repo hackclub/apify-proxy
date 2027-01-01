@@ -16,7 +16,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 
-	"apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/apify"
 )
 
 // outputParams shape the answer but not the run.

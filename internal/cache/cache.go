@@ -9,11 +9,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/policy"
-	"apify-proxy/internal/runs"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/tenant"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/policy"
+	"github.com/hackclub/apify-proxy/internal/runs"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/tenant"
 )
 
 const (

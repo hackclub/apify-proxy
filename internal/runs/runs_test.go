@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"apify-proxy/internal/apify"
-	"apify-proxy/internal/fakeapify"
-	"apify-proxy/internal/money"
-	"apify-proxy/internal/store"
-	"apify-proxy/internal/testdb"
+	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/fakeapify"
+	"github.com/hackclub/apify-proxy/internal/money"
+	"github.com/hackclub/apify-proxy/internal/store"
+	"github.com/hackclub/apify-proxy/internal/testdb"
 )
 
 type env struct {

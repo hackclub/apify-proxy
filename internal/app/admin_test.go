@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"apify-proxy/internal/fakeapify"
-	"apify-proxy/internal/fakehcb"
+	"github.com/hackclub/apify-proxy/internal/fakeapify"
+	"github.com/hackclub/apify-proxy/internal/fakehcb"
 )
 
 func TestAdminNeedsThePassword(t *testing.T) {
