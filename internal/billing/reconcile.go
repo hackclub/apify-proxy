@@ -137,7 +137,7 @@ var errLedger = errors.New("the ledger is incomplete")
 func (b *Billing) transfers(ctx context.Context, connection string, org hcb.Org, since time.Time) ([]*hcb.Transfer, error) {
 	var out []*hcb.Transfer
 	seen := map[string]bool{}
-	after, newest, sorted := "", time.Time{}, true
+	after, newest, sorted, total := "", time.Time{}, true, 0
 	for range maxPages {
 		var page *hcb.Page
 		err := b.call(ctx, connection, func(access string) (err error) {
@@ -150,6 +150,12 @@ func (b *Billing) transfers(ctx context.Context, connection string, org hcb.Org,
 		if page == nil {
 			return nil, errLedger
 		}
+		// New lines can join while the list is read. A smaller total means that
+		// lines went away, and then the count below proves nothing.
+		if page.Total < total {
+			return nil, errLedger
+		}
+		total = page.Total
 		old := false
 		for i := range page.Rows {
 			x := &page.Rows[i]
@@ -212,25 +218,38 @@ func (b *Billing) judge(ctx context.Context, o open, seen []*hcb.Transfer) error
 	}
 	switch {
 	case len(matches) > 1:
-		return b.flag(ctx, o.id, fmt.Sprintf("The parent's ledger has %d transfers with this token.", len(matches)))
+		return b.hold(ctx, o.id, fmt.Sprintf("The parent's ledger has %d transfers with this token.", len(matches)))
 	case len(matches) == 1 && o.mismatch(matches[0]) != "":
-		return b.flag(ctx, o.id, "The parent's ledger has this token with "+o.mismatch(matches[0])+".")
+		return b.hold(ctx, o.id, "The parent's ledger has this token with "+o.mismatch(matches[0])+".")
 	case len(matches) == 1:
 		b.Log.Info("found a lost transfer", "transfer", o.id, "hcb_transfer", matches[0].ID)
 		return b.complete(ctx, o.id, matches[0])
 	case similar:
-		return b.flag(ctx, o.id, "The parent's ledger has a transfer of the same amount without this token. Check whether it is the same one.")
+		return b.hold(ctx, o.id, "The parent's ledger has a transfer of the same amount without this token. Check whether it is the same one.")
 	case time.Since(o.sent) < b.Window:
 		return nil
 	}
-	b.Log.Warn("a lost transfer never happened; it can be sent again", "transfer", o.id)
-	_, err := b.Store.Pool.Exec(ctx, `UPDATE hcb_transfers SET state = 'failed', next_attempt_at = now(), attention = '', last_error = 'not in the parent''s ledger'
-		WHERE id = $1 AND state = 'unknown' AND sent_at = $2`, o.id, o.sent)
+	// After a mismatch, money may have gone to a place that this ledger does not
+	// show. Absence here proves nothing then, and the hold stays.
+	tag, err := b.Store.Pool.Exec(ctx, `UPDATE hcb_transfers SET state = 'failed', next_attempt_at = now(), attention = '', last_error = 'not in the parent''s ledger'
+		WHERE id = $1 AND state = 'unknown' AND sent_at = $2 AND mismatch = ''`, o.id, o.sent)
+	if err == nil && tag.RowsAffected() > 0 {
+		b.Log.Warn("a lost transfer never happened; it can be sent again", "transfer", o.id)
+	}
 	return err
 }
 
+// hold keeps an unknown transfer until a verified match or an operator settles
+// it. Later lookups that find nothing do not end a hold.
+func (b *Billing) hold(ctx context.Context, id, mismatch string) error {
+	_, err := b.Store.Pool.Exec(ctx, "UPDATE hcb_transfers SET mismatch = $2, attention = $2 WHERE id = $1 AND state = 'unknown'", id, mismatch)
+	return err
+}
+
+// flag asks for attention until the ledger can be read. The reason of a hold
+// says more, so it stays.
 func (b *Billing) flag(ctx context.Context, id, attention string) error {
-	_, err := b.Store.Pool.Exec(ctx, "UPDATE hcb_transfers SET attention = $2 WHERE id = $1 AND state = 'unknown'", id, attention)
+	_, err := b.Store.Pool.Exec(ctx, "UPDATE hcb_transfers SET attention = $2 WHERE id = $1 AND state = 'unknown' AND mismatch = ''", id, attention)
 	return err
 }
 

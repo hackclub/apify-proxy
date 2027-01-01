@@ -54,7 +54,7 @@ Usage is recorded from the start, but money only moves when `BILLING_ENABLED=tru
 1. A start reserves its maximum cost against the monthly limit, before anything is sent.
 2. After the run ends, its cost is read at 10 seconds, 1 hour and 24 hours. Each change adds a ledger entry. Entries are never edited.
 3. Once a day, each account that owes at least `BILLING_MIN_CENTS` pays the whole cents to the parent organization. Fractions of a cent stay on the balance.
-4. HCB has no idempotency keys. So every transfer is stored first and carries a unique token in its name. If the answer is lost, the transfer is *unknown* and is not sent again until a complete ledger of the parent shows that it did not happen. Anything odd in an answer or in the ledger leaves it *unknown*.
+4. HCB has no idempotency keys. So every transfer is stored first and carries a unique token in its name. If the answer is lost, the transfer is *unknown* and is not sent again until a complete ledger of the parent shows that it did not happen. Anything odd in an answer or in the ledger leaves it *unknown*. If HCB ever described a different transfer than the one sent, a missing entry is no proof either: the transfer is held until the ledger shows the exact payment or you decide on the **Attention** page.
 5. A refused transfer is tried five times with growing pauses. Then the account is suspended until it pays.
 
 The **Attention** page lists what needs a person: unclear transfers, runs that nobody started through the proxy, and runs whose cost is lost.

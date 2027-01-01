@@ -296,9 +296,12 @@ func suspend(ctx context.Context, tx pgx.Tx, account string) error {
 	return err
 }
 
-func (b *Billing) unknown(ctx context.Context, id, reason, attention string) error {
-	_, err := b.Store.Pool.Exec(ctx, `UPDATE hcb_transfers SET state = 'unknown', last_error = $2, attention = $3, next_attempt_at = NULL
-		WHERE id = $1 AND state IN ('pending', 'unknown')`, id, reason, attention)
+// unknown records that nobody knows whether a transfer happened. A mismatch is
+// what HCB said that does not fit the payment; it holds the transfer like hold.
+func (b *Billing) unknown(ctx context.Context, id, reason, mismatch string) error {
+	_, err := b.Store.Pool.Exec(ctx, `UPDATE hcb_transfers SET state = 'unknown', last_error = $2, next_attempt_at = NULL,
+			mismatch = coalesce(nullif($3, ''), mismatch), attention = coalesce(nullif($3, ''), mismatch)
+		WHERE id = $1 AND state IN ('pending', 'unknown')`, id, reason, mismatch)
 	return err
 }
 
@@ -310,7 +313,7 @@ func (b *Billing) complete(ctx context.Context, id string, sent *hcb.Transfer) e
 func complete(ctx context.Context, tx pgx.Tx, id string, sent *hcb.Transfer) error {
 	var account string
 	var cents int64
-	err := tx.QueryRow(ctx, `UPDATE hcb_transfers SET state = 'completed', completed_at = now(), attention = '', last_error = '', next_attempt_at = NULL,
+	err := tx.QueryRow(ctx, `UPDATE hcb_transfers SET state = 'completed', completed_at = now(), attention = '', mismatch = '', last_error = '', next_attempt_at = NULL,
 			hcb_transfer_id = nullif($2, ''), transaction_id = $3, remote_status = $4
 		WHERE id = $1 AND state IN ('pending', 'unknown') RETURNING account_id, amount_cents`,
 		id, sent.ID, sent.TransactionID, sent.Status).Scan(&account, &cents)
@@ -344,7 +347,7 @@ func (b *Billing) Cancel(ctx context.Context, id string) error {
 // Resolve records an operator's answer about an unknown transfer.
 func (b *Billing) Resolve(ctx context.Context, id string, happened bool) error {
 	if !happened {
-		return b.decide(ctx, id, `UPDATE hcb_transfers SET state = 'failed', attempts = 0, attention = '', next_attempt_at = now(),
+		return b.decide(ctx, id, `UPDATE hcb_transfers SET state = 'failed', attempts = 0, attention = '', mismatch = '', next_attempt_at = now(),
 			last_error = 'an operator confirmed that it did not happen' WHERE id = $1 AND state = 'unknown'`)
 	}
 	return b.Store.InTx(ctx, func(tx pgx.Tx) error {

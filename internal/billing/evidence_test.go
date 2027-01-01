@@ -49,6 +49,10 @@ func TestIncompleteLedgerIsNoEvidence(t *testing.T) {
 		"repeated page":             {`{"total_count":2,"has_more":true,"data":[` + row("a", 0) + `]}`, `{"total_count":2,"has_more":false,"data":[` + row("a", 0) + `]}`},
 		"empty page before the end": {`{"total_count":2,"has_more":true,"data":[]}`},
 		"short second page":         {`{"total_count":3,"has_more":true,"data":[` + row("a", 0) + `]}`, `{"total_count":3,"has_more":false,"data":[` + row("b", 0) + `]}`},
+		"shrinking total":           {`{"total_count":3,"has_more":true,"data":[` + row("a", 0) + `]}`, `{"total_count":2,"has_more":false,"data":[` + row("b", 0) + `]}`},
+		"shrinking, then growing":   {`{"total_count":4,"has_more":true,"data":[` + row("a", 0) + `]}`, `{"total_count":3,"has_more":true,"data":[` + row("b", 0) + `]}`, `{"total_count":4,"has_more":true,"data":[` + row("c", 0) + `]}`, `{"total_count":4,"has_more":false,"data":[` + row("d", 0) + `]}`},
+		"shrinking at an old row":   {`{"total_count":9,"has_more":true,"data":[` + row("a", 0) + `]}`, `{"total_count":8,"has_more":true,"data":[` + row("b", 300*24*time.Hour) + `]}`},
+		"shrinking after growing":   {`{"total_count":2,"has_more":true,"data":[` + row("a", 0) + `]}`, `{"total_count":4,"has_more":true,"data":[` + row("b", 0) + `]}`, `{"total_count":3,"has_more":false,"data":[` + row("c", 0) + `]}`},
 		"old row, wrong total":      {`{"total_count":5,"has_more":false,"data":[` + row("a", 300*24*time.Hour) + `]}`},
 		"empty transfer":            {transfer(`{}`)},
 		"transfer without parties":  {transfer(`{"id":"x","status":"completed","amount_cents":500,"reason":"r"}`)},
@@ -118,22 +122,26 @@ func (e *env) answer(edit func(map[string]any)) {
 
 func org(id string) map[string]any { return map[string]any{"id": id, "slug": id + "-slug"} }
 
+// wrongAnswers are successful answers that do not describe the payment.
+var wrongAnswers = map[string]func(map[string]any){
+	"wrong recipient":   func(v map[string]any) { v["to"] = org("org_child2") },
+	"no recipient":      func(v map[string]any) { delete(v, "to") },
+	"wrong sender":      func(v map[string]any) { v["from"] = org("org_child2") },
+	"no sender":         func(v map[string]any) { delete(v, "from") },
+	"wrong amount":      func(v map[string]any) { v["amount_cents"] = 501 },
+	"another marker":    func(v map[string]any) { v["reason"] = "Apify usage something-else" },
+	"no marker":         func(v map[string]any) { delete(v, "reason") },
+	"unfamiliar status": func(v map[string]any) { v["status"] = "scheduled" },
+	"review without a transaction": func(v map[string]any) {
+		v["status"] = "pending"
+		delete(v, "incoming_transaction_id")
+	},
+	"rejected, but another transfer": func(v map[string]any) { v["status"], v["to"] = "rejected", org("org_child2") },
+}
+
 func TestAnswerMustDescribeThePayment(t *testing.T) {
-	for name, edit := range map[string]func(map[string]any){
-		"wrong recipient":   func(v map[string]any) { v["to"] = org("org_child2") },
-		"no recipient":      func(v map[string]any) { delete(v, "to") },
-		"wrong sender":      func(v map[string]any) { v["from"] = org("org_child2") },
-		"no sender":         func(v map[string]any) { delete(v, "from") },
-		"wrong amount":      func(v map[string]any) { v["amount_cents"] = 501 },
-		"another marker":    func(v map[string]any) { v["reason"] = "Apify usage something-else" },
-		"no marker":         func(v map[string]any) { delete(v, "reason") },
-		"unfamiliar status": func(v map[string]any) { v["status"] = "scheduled" },
-		"review without a transaction": func(v map[string]any) {
-			v["status"] = "pending"
-			delete(v, "incoming_transaction_id")
-		},
-		"rejected, but another transfer": func(v map[string]any) { v["status"], v["to"] = "rejected", org("org_child2") },
-	} {
+	for name, edit := range wrongAnswers {
+
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
 			a := e.ready(5_000_000)
