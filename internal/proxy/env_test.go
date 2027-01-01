@@ -56,6 +56,7 @@ type env struct {
 
 func newEnv(t *testing.T, tweak ...func(*Options)) *env {
 	t.Helper()
+	t.Parallel()
 	e := &env{t: t, ctx: context.Background(), store: testdb.New(t), fake: fakeapify.New(t), logs: &syncBuffer{}}
 	client, err := apify.New(e.fake.URL, fakeapify.Token)
 	if err != nil {
@@ -137,6 +138,9 @@ func (c *caller) try(method, path, body string, header ...string) (reply, error)
 	resp, err := noRedirect().Do(req)
 	if err != nil {
 		return reply{}, err
+	}
+	if resp == nil {
+		return reply{}, io.ErrUnexpectedEOF
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)

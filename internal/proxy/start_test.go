@@ -28,6 +28,16 @@ func (e *env) count(sql string, args ...any) int {
 	return n
 }
 
+// upstream returns the nth run that reached the fake.
+func (e *env) upstream(n int) fakeapify.Run {
+	e.t.Helper()
+	all := e.fake.Runs()
+	if n >= len(all) {
+		e.t.Fatalf("only %d runs reached upstream", len(all))
+	}
+	return all[n]
+}
+
 // eventually polls until ok returns true.
 func (e *env) eventually(what string, ok func() bool) {
 	e.t.Helper()
@@ -55,7 +65,10 @@ func TestAsyncRunBelongsToItsCaller(t *testing.T) {
 		}
 	}
 	up := e.fake.Runs()
-	if len(up) != 2 || string(up[0].Body) != `{"q":"private-input-example"}` || !strings.Contains(up[0].Query, "memory=512") || strings.Contains(up[0].Query, "token") {
+	if len(up) != 2 {
+		t.Fatalf("upstream got %+v", up)
+	}
+	if string(up[0].Body) != `{"q":"private-input-example"}` || !strings.Contains(up[0].Query, "memory=512") || strings.Contains(up[0].Query, "token") {
 		t.Errorf("upstream got %+v", up)
 	}
 	if !strings.Contains(up[0].Query, "forcePermissionLevel=LIMITED_PERMISSIONS") {
@@ -133,7 +146,7 @@ func TestSyncFailureAndTimeout(t *testing.T) {
 	a := e.caller("Alpha")
 	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Status: "FAILED"} }
 	r := a.want(400, "POST", "/v2/acts/actPublic1/run-sync-get-dataset-items", "{}")
-	if !strings.Contains(r.body, `"type":"run-failed"`) || !strings.Contains(r.body, e.fake.Runs()[0].ID) {
+	if !strings.Contains(r.body, `"type":"run-failed"`) || !strings.Contains(r.body, e.upstream(0).ID) {
 		t.Errorf("%s", r.body)
 	}
 	e.fake.Plan = func(string, []byte) fakeapify.Outcome { return fakeapify.Outcome{Delay: -1} }
@@ -141,7 +154,7 @@ func TestSyncFailureAndTimeout(t *testing.T) {
 	if !strings.Contains(r.body, `"type":"run-timeout-exceeded"`) {
 		t.Errorf("%s", r.body)
 	}
-	id := e.fake.Runs()[1].ID
+	id := e.upstream(1).ID
 	if state, _ := e.runState(id); state != "running" {
 		t.Errorf("the run was not kept: %s", state)
 	}
@@ -173,9 +186,12 @@ func TestClientLeavingDuringStartKeepsTheRun(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		return false
 	}
-	req, _ := http.NewRequestWithContext(ctx, "POST", e.srv.URL+"/v2/acts/actPublic1/runs", strings.NewReader("{}"))
+	req, err := http.NewRequestWithContext(ctx, "POST", e.srv.URL+"/v2/acts/actPublic1/runs", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Authorization", "Bearer "+a.key)
-	if resp, err := http.DefaultClient.Do(req); err == nil {
+	if resp, err := http.DefaultClient.Do(req); err == nil && resp != nil {
 		resp.Body.Close()
 	}
 	e.eventually("the run to be recorded", func() bool {

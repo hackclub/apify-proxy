@@ -119,7 +119,7 @@ func TestForwardStreamsWithoutBuffering(t *testing.T) {
 		_, _ = io.WriteString(w, "{\"n\":2}\n")
 	})
 	resp, err := http.Get(srv.URL + "/v2/logs/r")
-	if err != nil {
+	if err != nil || resp == nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
@@ -167,7 +167,7 @@ func TestForwardTruncationIsVisibleToTheClient(t *testing.T) {
 		panic(http.ErrAbortHandler)
 	})
 	resp, err := http.Get(srv.URL + "/v2/datasets/d/items")
-	if err != nil {
+	if err != nil || resp == nil {
 		return
 	}
 	defer resp.Body.Close()
@@ -193,7 +193,7 @@ func TestForwardDoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, "https://storage.example.com/signed", http.StatusFound)
 	})
 	resp, err := noRedirect().Get(srv.URL + "/v2/key-value-stores/s/records/k")
-	if err != nil {
+	if err != nil || resp == nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()

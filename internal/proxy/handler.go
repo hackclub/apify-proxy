@@ -18,6 +18,7 @@ import (
 
 	"apify-proxy/internal/apify"
 	"apify-proxy/internal/auth"
+	"apify-proxy/internal/cache"
 	"apify-proxy/internal/logx"
 	"apify-proxy/internal/policy"
 	"apify-proxy/internal/runs"
@@ -27,10 +28,13 @@ import (
 
 // Options configures a Handler.
 type Options struct {
-	Store        *store.Store
-	Client       *apify.Client
-	Log          *slog.Logger
-	Runs         *runs.Service
+	Store  *store.Store
+	Client *apify.Client
+	Log    *slog.Logger
+	Runs   *runs.Service
+	// CacheTTL is the largest age of a shared result, unless the account or
+	// the key has its own value. Zero turns the cache off.
+	CacheTTL     time.Duration
 	MaxBodyBytes int64
 	// SyncTimeout is how long the run-sync endpoints wait.
 	SyncTimeout time.Duration
@@ -43,11 +47,13 @@ type Handler struct {
 	Options
 	tenants *tenant.Tenants
 	fwd     *forwarder
+	cache   *cache.Cache
 }
 
 // New returns a Handler.
 func New(o Options) *Handler {
-	return &Handler{Options: o, tenants: &tenant.Tenants{Store: o.Store}, fwd: newForwarder(o.Client, o.Log)}
+	return &Handler{Options: o, tenants: &tenant.Tenants{Store: o.Store}, fwd: newForwarder(o.Client, o.Log),
+		cache: &cache.Cache{Store: o.Store, Client: o.Client, Runs: o.Runs}}
 }
 
 // call is one authenticated, allowed request.
@@ -318,6 +324,7 @@ func (h *Handler) run(c *call) error {
 		}
 	}
 	path := "/v2/actor-runs/" + url.PathEscape(id)
+	//exhaustive:ignore
 	switch c.m.Kind {
 	case policy.RunLog:
 		return h.forward(c, path+"/log")
@@ -342,6 +349,11 @@ func (h *Handler) run(c *call) error {
 	case policy.RunResurrect:
 		return h.reopen(c, id, "resurrect")
 	default:
+		if c.m.Kind == policy.RunDelete {
+			if err := h.Runs.Invalidate(c.ctx, id); err != nil {
+				return err
+			}
+		}
 		return h.forward(c, path)
 	}
 }
@@ -441,6 +453,9 @@ func (h *Handler) storage(c *call) error {
 			if err := c.active(); err != nil {
 				return err
 			}
+		}
+		if err := h.Runs.InvalidateStorage(c.ctx, id); err != nil {
+			return err
 		}
 	}
 	// Names and run-relative paths become the storage ID that was checked, so

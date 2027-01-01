@@ -32,7 +32,8 @@ func New(w io.Writer, level slog.Leveler, secrets ...string) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{
 		Level: level,
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			//exhaustive:ignore // Only these kinds can hold text.
+			// Only these kinds can hold text.
+			//exhaustive:ignore
 			switch a.Value.Kind() {
 			case slog.KindString:
 				a.Value = slog.StringValue(clean(a.Value.String()))

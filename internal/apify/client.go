@@ -81,7 +81,14 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		req.Header = header.Clone()
 	}
 	c.Authorize(req.Header)
-	return c.http.Do(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("no response")
+	}
+	return resp, nil
 }
 
 // Error is an upstream response with a failure status.

@@ -107,7 +107,7 @@ func TestAccounts(t *testing.T) {
 	if err := s.ResumeAccount(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Account(ctx, a.ID); got.Status != store.AccountActive || got.SuspendedReason != "" {
+	if got, err := s.Account(ctx, a.ID); err != nil || got.Status != store.AccountActive || got.SuspendedReason != "" {
 		t.Errorf("%+v", got)
 	}
 	if _, err := s.Account(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, store.ErrNotFound) {

@@ -10,6 +10,6 @@ import (
 )
 
 func testOptions(s *store.Store, c *apify.Client, log *slog.Logger) Options {
-	return Options{Store: s, Client: c, Log: log, MaxBodyBytes: 1 << 20, SyncTimeout: 20 * time.Second,
+	return Options{Store: s, Client: c, Log: log, MaxBodyBytes: 1 << 20, SyncTimeout: 20 * time.Second, CacheTTL: 24 * time.Hour,
 		Runs: &runs.Service{Store: s, Client: c, Log: log}}
 }

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"apify-proxy/internal/apify"
+	"apify-proxy/internal/cache"
 	"apify-proxy/internal/policy"
 	"apify-proxy/internal/runs"
 	"apify-proxy/internal/tenant"
@@ -24,6 +27,7 @@ var startOptions = []string{"timeout", "memory", "maxItems", "maxTotalChargeUsd"
 type target struct {
 	actorID, taskID string
 	path            string // upstream path of the start
+	cacheID         string
 }
 
 func (h *Handler) target(c *call) (*target, error) {
@@ -32,20 +36,88 @@ func (h *Handler) target(c *call) (*target, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &target{actorID: t.ActID, taskID: t.ID, path: "/v2/actor-tasks/" + url.PathEscape(t.ID) + "/runs"}, nil
+		return &target{actorID: t.ActID, taskID: t.ID, path: "/v2/actor-tasks/" + url.PathEscape(t.ID) + "/runs",
+			cacheID: "task " + t.ID + " " + t.ModifiedAt}, nil
 	}
 	a, err := h.actor(c, c.m.Actor)
 	if err != nil {
 		return nil, err
 	}
-	return &target{actorID: a.ID, path: "/v2/actors/" + url.PathEscape(a.ID) + "/runs"}, nil
+	return &target{actorID: a.ID, path: "/v2/actors/" + url.PathEscape(a.ID) + "/runs", cacheID: "actor " + a.ID}, nil
 }
+
+// Values of the cache header on start responses.
+const (
+	cacheHeader = "X-Apify-Proxy-Cache"
+	runHeader   = "X-Apify-Proxy-Run-Id"
+	cacheHit    = "HIT"
+	cacheMiss   = "MISS"
+	cacheBypass = "BYPASS"
+)
+
+// plan says how one start uses the cache.
+type plan struct {
+	key         []byte // nil when the result must stay private
+	read        bool
+	ttl         time.Duration
+	description string
+}
+
+func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) plan {
+	p := plan{ttl: h.CacheTTL, description: cacheBypass}
+	if s := c.id.CacheTTLSeconds; s != nil {
+		p.ttl = time.Duration(*s) * time.Second
+	}
+	// A hit would not fire the caller's webhooks.
+	if p.ttl <= 0 || query.Has("webhooks") {
+		return p
+	}
+	p.read = true
+	for v := range strings.SplitSeq(strings.ToLower(strings.Join(c.r.Header.Values("Cache-Control"), ",")), ",") {
+		name, value, _ := strings.Cut(strings.TrimSpace(v), "=")
+		switch name {
+		case "no-store":
+			p.read = false
+			return p
+		case "no-cache":
+			p.read = false
+		case "max-age":
+			n, err := strconv.ParseInt(strings.Trim(value, `"`), 10, 64)
+			if err != nil || n <= 0 {
+				p.read = false
+			} else if age := time.Duration(min(n, 1<<31)) * time.Second; age < p.ttl {
+				p.ttl = age
+			}
+		}
+	}
+	key, ok := cache.Key(t.cacheID, query, c.r.Header, body, h.MaxBodyBytes)
+	if !ok {
+		p.read = false
+		return p
+	}
+	p.key = key
+	if p.read {
+		p.description = cacheMiss
+	}
+	return p
+}
+
+const (
+	// maxFollows is how often a request follows a run that then fails, before
+	// it starts its own.
+	maxFollows = 3
+	// maxConflicts bounds the races with other callers for the same key.
+	maxConflicts = 10
+)
 
 // startRun handles async starts and both sync forms. A sync request becomes an
 // async start plus a wait, because the upstream sync endpoints do not say
 // which run they started.
 func (h *Handler) startRun(c *call) error {
-	began := time.Now()
+	if err := c.active(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(h.SyncTimeout)
 	t, err := h.target(c)
 	if err != nil {
 		return err
@@ -55,32 +127,96 @@ func (h *Handler) startRun(c *call) error {
 		return err
 	}
 	query, _ := url.ParseQuery(c.query)
-	run, resp, err := h.launch(c, t, query, body)
-	if err != nil {
-		return err
+	p := h.plan(c, t, query, body)
+	for follows, conflicts := 0, 0; ; {
+		if p.read && follows < maxFollows {
+			result, err := h.fromCache(c, &p, query, deadline)
+			if err != nil || result == cacheAnswered {
+				return err
+			}
+			if result == cacheFailed {
+				follows++
+				continue
+			}
+		}
+		run, resp, err := h.launch(c, t, query, body, p)
+		if errors.Is(err, runs.ErrInFlight) {
+			if conflicts++; follows >= maxFollows || conflicts >= maxConflicts {
+				p.key = nil
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		c.w.Header().Set(cacheHeader, p.description)
+		if run == nil {
+			writeBuffered(c.w, resp)
+			return nil
+		}
+		c.w.Header().Set(runHeader, run.ID)
+		if c.m.Kind == policy.StartRun {
+			return h.answerAsync(c, run.ID, query, resp, nil)
+		}
+		if run, err = h.await(c.ctx, run, deadline); err != nil {
+			return err
+		}
+		return h.answerSync(c, run)
 	}
-	if run == nil {
-		writeBuffered(c.w, resp)
-		return nil
-	}
-	if c.m.Kind == policy.StartRun {
-		return h.answerAsync(c, run.ID, query, resp)
-	}
-	if run, err = h.await(c.ctx, run, began.Add(h.SyncTimeout)); err != nil {
-		return err
-	}
-	return h.answerSync(c, run)
 }
 
-func (h *Handler) launch(c *call, t *target, query url.Values, body []byte) (*apify.Run, *apify.Response, error) {
-	p, err := h.Runs.Begin(c.ctx, runs.Spec{AccountID: c.id.AccountID, KeyID: c.id.KeyID, ActorID: t.actorID, TaskID: t.taskID})
+type cacheResult int
+
+const (
+	cacheEmpty    cacheResult = iota // nothing to share
+	cacheAnswered                    // the response was sent
+	cacheFailed                      // the shared run failed while we waited
+)
+
+// fromCache answers from a shared run if it can.
+func (h *Handler) fromCache(c *call, p *plan, query url.Values, deadline time.Time) (cacheResult, error) {
+	hit, err := h.cache.Find(c.ctx, p.key, p.ttl)
+	if err != nil {
+		if c.ctx.Err() != nil {
+			return cacheEmpty, errClientGone
+		}
+		// A paid run is better than an error. It stays out of the cache, which
+		// may still hold a good entry.
+		h.Log.Warn("cache lookup failed", "err", err)
+		p.key, p.read = nil, false
+		return cacheEmpty, nil
+	}
+	if hit == nil {
+		return cacheEmpty, nil
+	}
+	if c.m.Kind != policy.StartRun {
+		run, err := h.await(c.ctx, hit.Run, deadline)
+		if err != nil {
+			return cacheEmpty, err
+		}
+		if run.Status != apify.StatusSucceeded {
+			return cacheFailed, nil
+		}
+		hit.Run = run
+	}
+	if err := h.cache.Use(c.ctx, c.id, hit, p.ttl); err != nil {
+		return cacheEmpty, err
+	}
+	c.w.Header().Set(cacheHeader, cacheHit)
+	c.w.Header().Set(runHeader, hit.Run.ID)
+	if c.m.Kind != policy.StartRun {
+		return cacheAnswered, h.answerSync(c, hit.Run)
+	}
+	hit.Response.Status = http.StatusCreated
+	return cacheAnswered, h.answerAsync(c, hit.Run.ID, query, hit.Response, redactRun)
+}
+
+func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use plan) (*apify.Run, *apify.Response, error) {
+	p, err := h.Runs.Begin(c.ctx, runs.Spec{AccountID: c.id.AccountID, KeyID: c.id.KeyID, ActorID: t.actorID, TaskID: t.taskID, CacheKey: use.key, Refresh: !use.read})
 	if err != nil {
 		return nil, nil, startError(err)
 	}
-	q := url.Values{}
-	for k, v := range query {
-		q[k] = v
-	}
+	q := maps.Clone(query)
 	// The proxy waits by itself, after it has recorded the run.
 	q.Del("waitForFinish")
 	q.Del("outputRecordKey")
@@ -89,6 +225,10 @@ func (h *Handler) launch(c *call, t *target, query url.Values, body []byte) (*ap
 		q.Set("forcePermissionLevel", "LIMITED_PERMISSIONS")
 	}
 	run, resp, err := h.Runs.Launch(c.ctx, p, t.path, q, upstreamHeader(c.r.Header), body)
+	if resp != nil {
+		// It points at the upstream API, where the caller's key is not valid.
+		resp.Header.Del("Location")
+	}
 	return run, resp, startError(err)
 }
 
@@ -102,21 +242,24 @@ func startError(err error) error {
 	return err
 }
 
-// answerAsync returns the started run, waiting for it first when asked to.
-func (h *Handler) answerAsync(c *call, runID string, query url.Values, started *apify.Response) error {
+// answerAsync returns a run, waiting for it first when asked to. A non-nil
+// edit changes the run object.
+func (h *Handler) answerAsync(c *call, runID string, query url.Values, started *apify.Response, edit func(map[string]any)) error {
+	answer := started
 	if wait, err := strconv.ParseFloat(query.Get("waitForFinish"), 64); err == nil && wait >= 1 {
 		q := url.Values{"waitForFinish": {strconv.Itoa(int(min(wait, 60)))}}
 		b, err := h.Client.Exchange(c.ctx, http.MethodGet, "/v2/actor-runs/"+url.PathEscape(runID), q, nil, nil)
-		if err == nil && b.Status == http.StatusOK {
-			h.observe(c.ctx, b)
-			b.Status = started.Status
-			writeBuffered(c.w, b)
-			return nil
-		}
 		// The run has started, so a failed wait must not look like a failed
 		// start.
+		if err == nil && b.Status == http.StatusOK {
+			h.observe(c.ctx, b)
+			b.Status, answer = started.Status, b
+		}
 	}
-	writeBuffered(c.w, started)
+	if edit != nil {
+		return h.writeEdited(c, answer, edit)
+	}
+	writeBuffered(c.w, answer)
 	return nil
 }
 
@@ -136,6 +279,8 @@ func (h *Handler) observe(ctx context.Context, b *apify.Response) {
 	}
 }
 
+var errClientGone = errors.New("the client left")
+
 // await polls a run until it ends or the deadline passes.
 func (h *Handler) await(ctx context.Context, run *apify.Run, deadline time.Time) (*apify.Run, error) {
 	for !run.Terminal() {
@@ -148,7 +293,7 @@ func (h *Handler) await(ctx context.Context, run *apify.Run, deadline time.Time)
 		pause := min(left, 100*time.Millisecond)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, errClientGone
 			}
 			if ue, ok := errors.AsType[*apify.Error](err); ok && ue.Status/100 == 4 && ue.Status != http.StatusTooManyRequests && ue.Status != http.StatusRequestTimeout {
 				return nil, err
@@ -160,7 +305,7 @@ func (h *Handler) await(ctx context.Context, run *apify.Run, deadline time.Time)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, errClientGone
 		case <-time.After(pause):
 		}
 	}

@@ -52,7 +52,10 @@ func TestBox(t *testing.T) {
 			t.Errorf("%s value opened", name)
 		}
 	}
-	other, _ := NewBox(bytes.Repeat([]byte{8}, 32))
+	other, err := NewBox(bytes.Repeat([]byte{8}, 32))
+	if err != nil || other == nil {
+		t.Fatal(err)
+	}
 	if _, err := other.Open(sealed, "conn1/refresh"); err == nil {
 		t.Error("opened with the wrong key")
 	}

@@ -125,8 +125,8 @@ func (s *Server) Start(actor, parent, cost string) string {
 func (s *Server) Finish(id, status, cost string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.runs[id]
 	now := time.Now().UTC()
+	r := s.known(id)
 	r.Status, r.Finished, r.Cost = status, &now, cost
 }
 
@@ -134,7 +134,29 @@ func (s *Server) Finish(id, status, cost string) {
 func (s *Server) SetCost(id, cost string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.runs[id].Cost = cost
+	s.known(id).Cost = cost
+}
+
+// Age moves every run into the past.
+func (s *Server) Age(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.runs {
+		s.tick(r)
+		r.Started = r.Started.Add(-d)
+		if r.Finished != nil {
+			end := r.Finished.Add(-d)
+			r.Finished = &end
+		}
+	}
+}
+
+func (s *Server) known(id string) *Run {
+	r, ok := s.runs[id]
+	if !ok || r == nil {
+		panic("fakeapify: no run " + id)
+	}
+	return r
 }
 
 // Forget deletes a run.

@@ -37,6 +37,8 @@ var (
 	ErrSuspended = errors.New("account is suspended")
 	// ErrUnconfirmed reports a start whose outcome is unknown.
 	ErrUnconfirmed = errors.New("the run may have started, but Apify did not confirm it")
+	// ErrInFlight reports that an equal run is already in flight.
+	ErrInFlight = errors.New("an equal run is in flight")
 )
 
 // Service records runs.
@@ -50,6 +52,10 @@ type Service struct {
 type Spec struct {
 	AccountID, KeyID string
 	ActorID, TaskID  string
+	// CacheKey shares the result with equal requests. Nil keeps it private.
+	CacheKey []byte
+	// Refresh takes the key over from an equal run that holds it.
+	Refresh bool
 }
 
 // Pending is a recorded start that has not been sent yet.
@@ -79,9 +85,25 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 		if status != store.AccountActive {
 			return ErrSuspended
 		}
-		return tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token)
+		err := tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token)
 			VALUES ($1, $2, $3, $4, 'starting', $5) RETURNING id`,
 			spec.AccountID, spec.KeyID, spec.ActorID, spec.TaskID, token).Scan(&p.ID)
+		if err != nil || spec.CacheKey == nil {
+			return err
+		}
+		if spec.Refresh {
+			if _, err := tx.Exec(ctx, "UPDATE cache_entries SET state = 'dead' WHERE key = $1 AND state = 'pending'", spec.CacheKey); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx, "INSERT INTO cache_entries (key, run_id) VALUES ($1, $2) ON CONFLICT (key) WHERE state = 'pending' DO NOTHING", spec.CacheKey, p.ID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrInFlight
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -143,7 +165,30 @@ func neverSent(err error) bool {
 }
 
 func (s *Service) settleStart(ctx context.Context, p *Pending, state, reason string) error {
-	_, err := s.Store.Pool.Exec(ctx, "UPDATE runs SET state = $2, last_error = $3 WHERE id = $1 AND state = 'starting'", p.ID, state, reason)
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "UPDATE runs SET state = $2, last_error = $3 WHERE id = $1 AND state = 'starting'", p.ID, state, reason); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "UPDATE cache_entries SET state = 'dead' WHERE run_id = $1", p.ID)
+		return err
+	})
+}
+
+// Invalidate stops the cache from sharing a run that its owner changes.
+func (s *Service) Invalidate(ctx context.Context, apifyRunID string) error {
+	return invalidate(ctx, s.Store.Pool, apifyRunID)
+}
+
+func invalidate(ctx context.Context, db store.DB, apifyRunID string) error {
+	_, err := db.Exec(ctx, `UPDATE cache_entries SET state = 'dead' WHERE state <> 'dead'
+		AND run_id IN (SELECT id FROM runs WHERE apify_run_id = $1)`, apifyRunID)
+	return err
+}
+
+// InvalidateStorage does the same for the default storages of a run.
+func (s *Service) InvalidateStorage(ctx context.Context, id string) error {
+	_, err := s.Store.Pool.Exec(ctx, `UPDATE cache_entries SET state = 'dead' WHERE state <> 'dead'
+		AND run_id IN (SELECT id FROM runs WHERE dataset_id = $1 OR store_id = $1)`, id)
 	return err
 }
 
@@ -231,6 +276,9 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID string) error {
 		}
 		if status != store.AccountActive {
 			return ErrSuspended
+		}
+		if err := invalidate(ctx, tx, apifyRunID); err != nil {
+			return err
 		}
 		_, err = tx.Exec(ctx, "UPDATE runs SET state = 'running', finished_at = NULL WHERE apify_run_id = $1", apifyRunID)
 		return err

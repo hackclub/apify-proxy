@@ -89,7 +89,10 @@ func TestAuthenticate(t *testing.T) {
 func TestCacheTTLPrecedence(t *testing.T) {
 	s, ctx := testdb.New(t), context.Background()
 	hour, zero := int64(3600), int64(0)
-	a, _ := s.CreateAccount(ctx, store.NewAccount{Name: "Example", SpendLimitMicros: 1, CacheTTLSeconds: &hour})
+	a, err := s.CreateAccount(ctx, store.NewAccount{Name: "Example", SpendLimitMicros: 1, CacheTTLSeconds: &hour})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, p1, _ := s.CreateAPIKey(ctx, a.ID, "inherits", nil)
 	_, p2, _ := s.CreateAPIKey(ctx, a.ID, "overrides", &zero)
 	if id, err := s.Authenticate(ctx, p1); err != nil || id.CacheTTLSeconds == nil || *id.CacheTTLSeconds != 3600 {
