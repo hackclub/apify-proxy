@@ -62,10 +62,24 @@ type plan struct {
 	read        bool
 	ttl         time.Duration
 	description string
+	// wait is the client's waitForFinish. A wait for a shared run uses it up.
+	wait  time.Duration
+	until time.Time
+}
+
+// left is how long the client still wants to wait.
+func (p *plan) left() time.Duration {
+	if p.until.IsZero() {
+		return p.wait
+	}
+	return time.Until(p.until)
 }
 
 func (h *Handler) plan(c *call, t *target, query url.Values, body []byte) plan {
 	p := plan{ttl: h.CacheTTL, description: cacheBypass}
+	if n, err := strconv.ParseFloat(query.Get("waitForFinish"), 64); err == nil && n >= 1 && c.m.Kind == policy.StartRun {
+		p.wait = time.Duration(min(n, 60)) * time.Second
+	}
 	if s := c.id.CacheTTLSeconds; s != nil {
 		p.ttl = time.Duration(*s) * time.Second
 	}
@@ -147,10 +161,37 @@ func (h *Handler) chargeLimit(c *call, query url.Values) (int64, error) {
 // async start plus a wait, because the upstream sync endpoints do not say
 // which run they started.
 func (h *Handler) startRun(c *call) error {
+	if c.m.Kind == policy.StartRun {
+		return h.start(c)
+	}
+	// Everything until the first byte of the result counts.
+	client := c.ctx
+	ctx, cancel := context.WithTimeout(client, h.SyncTimeout)
+	defer cancel()
+	c.ctx = ctx
+	err := h.start(c)
+	if err == nil || ctx.Err() == nil || client.Err() != nil {
+		return err
+	}
+	if _, ok := errors.AsType[*failure](err); ok {
+		return err
+	}
+	if _, ok := errors.AsType[*apify.Error](err); ok {
+		return err
+	}
+	return h.timedOut()
+}
+
+// timedOut is the answer of the upstream sync endpoints. The run goes on.
+func (h *Handler) timedOut() error {
+	return fail(http.StatusRequestTimeout, "run-timeout-exceeded",
+		fmt.Sprintf("Actor run exceeded the timeout of %d seconds for this API endpoint", int(h.SyncTimeout.Seconds())))
+}
+
+func (h *Handler) start(c *call) error {
 	if err := c.active(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(h.SyncTimeout)
 	t, err := h.target(c)
 	if err != nil {
 		return err
@@ -168,7 +209,7 @@ func (h *Handler) startRun(c *call) error {
 	p := h.plan(c, t, query, body)
 	for follows, conflicts := 0, 0; ; {
 		if p.read && follows < maxFollows {
-			result, err := h.fromCache(c, &p, query, deadline)
+			result, err := h.fromCache(c, &p)
 			if err != nil || result == cacheAnswered {
 				return err
 			}
@@ -194,9 +235,9 @@ func (h *Handler) startRun(c *call) error {
 		}
 		c.w.Header().Set(runHeader, run.ID)
 		if c.m.Kind == policy.StartRun {
-			return h.answerAsync(c, run.ID, query, resp, nil)
+			return h.answerAsync(c, run.ID, p.left(), resp, nil)
 		}
-		if run, err = h.await(c.ctx, run, deadline); err != nil {
+		if run, err = h.await(c.ctx, run); err != nil {
 			return err
 		}
 		return h.answerSync(c, run)
@@ -212,30 +253,40 @@ const (
 )
 
 // fromCache answers from a shared run if it can.
-func (h *Handler) fromCache(c *call, p *plan, query url.Values, deadline time.Time) (cacheResult, error) {
+func (h *Handler) fromCache(c *call, p *plan) (cacheResult, error) {
 	hit, err := h.cache.Find(c.ctx, p.key, p.ttl)
 	if err != nil {
-		if c.ctx.Err() != nil {
-			return cacheEmpty, errClientGone
-		}
-		// A paid run is better than an error. It stays out of the cache, which
-		// may still hold a good entry.
-		h.Log.Warn("cache lookup failed", "err", err)
-		p.key, p.read = nil, false
-		return cacheEmpty, nil
+		return h.lookupFailed(c, p, err)
 	}
 	if hit == nil {
 		return cacheEmpty, nil
 	}
-	if c.m.Kind != policy.StartRun {
-		run, err := h.await(c.ctx, hit.Run, deadline)
-		if err != nil {
-			return cacheEmpty, err
+	async := c.m.Kind == policy.StartRun
+	if !hit.Run.Terminal() && (!async || p.left() > 0) {
+		ctx := c.ctx
+		if async {
+			if p.until.IsZero() {
+				p.until = time.Now().Add(p.wait)
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, p.until)
+			defer cancel()
 		}
-		if run.Status != apify.StatusSucceeded {
+		_, err := h.await(ctx, hit.Run)
+		if c.ctx.Err() != nil {
+			return cacheEmpty, c.ctx.Err()
+		}
+		if err != nil && ctx.Err() == nil {
+			h.Log.Warn("a shared run could not be followed", "apify_run", hit.Run.ID, "err", err)
 			return cacheFailed, nil
 		}
-		hit.Run = run
+		// Nobody has looked at the result yet.
+		if hit, err = h.cache.Recheck(c.ctx, hit); err != nil {
+			return h.lookupFailed(c, p, err)
+		}
+		if hit == nil || (!async && !hit.Run.Terminal()) {
+			return cacheFailed, nil
+		}
 	}
 	err = h.cache.Use(c.ctx, c.id, hit, p.ttl)
 	if errors.Is(err, cache.ErrStale) {
@@ -246,11 +297,26 @@ func (h *Handler) fromCache(c *call, p *plan, query url.Values, deadline time.Ti
 	}
 	c.w.Header().Set(cacheHeader, cacheHit)
 	c.w.Header().Set(runHeader, hit.Run.ID)
-	if c.m.Kind != policy.StartRun {
+	if !async {
 		return cacheAnswered, h.answerSync(c, hit.Run)
 	}
 	hit.Response.Status = http.StatusCreated
-	return cacheAnswered, h.answerAsync(c, hit.Run.ID, query, hit.Response, redactRun)
+	wait := p.left()
+	if hit.Run.Terminal() {
+		wait = 0
+	}
+	return cacheAnswered, h.answerAsync(c, hit.Run.ID, wait, hit.Response, redactRun)
+}
+
+// lookupFailed falls back to a run that stays out of the cache, which may still
+// hold a good entry. A paid run is better than an error.
+func (h *Handler) lookupFailed(c *call, p *plan, err error) (cacheResult, error) {
+	if c.ctx.Err() != nil {
+		return cacheEmpty, c.ctx.Err()
+	}
+	h.Log.Warn("cache lookup failed", "err", err)
+	p.key, p.read = nil, false
+	return cacheEmpty, nil
 }
 
 func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use plan, limit int64) (*apify.Run, *apify.Response, error) {
@@ -288,10 +354,10 @@ func startError(err error) error {
 
 // answerAsync returns a run, waiting for it first when asked to. A non-nil
 // edit changes the run object.
-func (h *Handler) answerAsync(c *call, runID string, query url.Values, started *apify.Response, edit func(map[string]any)) error {
+func (h *Handler) answerAsync(c *call, runID string, wait time.Duration, started *apify.Response, edit func(map[string]any)) error {
 	answer := started
-	if wait, err := strconv.ParseFloat(query.Get("waitForFinish"), 64); err == nil && wait >= 1 {
-		q := url.Values{"waitForFinish": {strconv.Itoa(int(min(wait, 60)))}}
+	if wait >= time.Second {
+		q := url.Values{"waitForFinish": {strconv.Itoa(int(wait / time.Second))}}
 		b, err := h.Client.Exchange(c.ctx, http.MethodGet, "/v2/actor-runs/"+url.PathEscape(runID), q, nil, nil)
 		// The run has started, so a failed wait must not look like a failed
 		// start.
@@ -323,33 +389,30 @@ func (h *Handler) observe(ctx context.Context, b *apify.Response) {
 	}
 }
 
-var errClientGone = errors.New("the client left")
-
-// await polls a run until it ends or the deadline passes.
-func (h *Handler) await(ctx context.Context, run *apify.Run, deadline time.Time) (*apify.Run, error) {
+// await polls a run until it ends or ctx does.
+func (h *Handler) await(ctx context.Context, run *apify.Run) (*apify.Run, error) {
 	for !run.Terminal() {
-		left := time.Until(deadline)
-		if left <= 0 {
-			return nil, fail(http.StatusRequestTimeout, "run-timeout-exceeded",
-				fmt.Sprintf("Actor run exceeded the timeout of %d seconds for this API endpoint", int(h.SyncTimeout.Seconds())))
+		left := time.Minute
+		if end, ok := ctx.Deadline(); ok {
+			left = time.Until(end)
 		}
 		next, err := h.Client.Run(ctx, run.ID, left)
-		pause := min(left, 100*time.Millisecond)
+		pause := 100 * time.Millisecond
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, errClientGone
+				return nil, ctx.Err()
 			}
 			if ue, ok := errors.AsType[*apify.Error](err); ok && ue.Status/100 == 4 && ue.Status != http.StatusTooManyRequests && ue.Status != http.StatusRequestTimeout {
 				return nil, err
 			}
 			h.Log.Warn("polling a run failed; trying again", "apify_run", run.ID, "err", err)
-			pause = min(left, time.Second)
+			pause = time.Second
 		} else if run = next; run.Terminal() {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return nil, errClientGone
+			return nil, ctx.Err()
 		case <-time.After(pause):
 		}
 	}
@@ -365,7 +428,20 @@ func (h *Handler) answerSync(c *call, run *apify.Run) error {
 	if run.Status != apify.StatusSucceeded {
 		return fail(http.StatusBadRequest, "run-failed", fmt.Sprintf("Actor run did not succeed (run ID: %s, status: %s).", run.ID, run.Status))
 	}
-	r := c.r.Clone(c.ctx)
+	// The deadline is for the start of the result. The rest may take longer.
+	ctx, cancel := context.WithCancelCause(c.r.Context())
+	defer cancel(nil)
+	began := func() error { return nil }
+	if end, ok := c.ctx.Deadline(); ok {
+		late := time.AfterFunc(time.Until(end), func() { cancel(h.timedOut()) })
+		began = func() error {
+			if !late.Stop() {
+				return h.timedOut()
+			}
+			return nil
+		}
+	}
+	r := c.r.Clone(ctx)
 	r.Method, r.Body, r.ContentLength, r.Header = http.MethodGet, http.NoBody, 0, upstreamHeader(c.r.Header)
 	r.Header.Del("Content-Type")
 	r.Header.Del("Content-Encoding")
@@ -374,7 +450,7 @@ func (h *Handler) answerSync(c *call, run *apify.Run) error {
 	}
 	if c.m.Kind == policy.RunSyncItems {
 		h.fwd.forwardAs(c.w, r, "/v2/datasets/"+url.PathEscape(run.DefaultDatasetID)+"/items", dropParams(c.query, startOptions...),
-			map[int]int{http.StatusOK: http.StatusCreated}, nil)
+			translation{statuses: map[int]int{http.StatusOK: http.StatusCreated}, began: began})
 		return nil
 	}
 	q, _ := url.ParseQuery(c.query)
@@ -384,7 +460,7 @@ func (h *Handler) answerSync(c *call, run *apify.Run) error {
 	}
 	// An Actor does not have to write an output record.
 	h.fwd.forwardAs(c.w, r, "/v2/key-value-stores/"+url.PathEscape(run.DefaultKeyValueStoreID)+"/records/"+url.PathEscape(key), "",
-		map[int]int{http.StatusOK: http.StatusCreated, http.StatusNotFound: http.StatusCreated}, []int{http.StatusNotFound})
+		translation{statuses: map[int]int{http.StatusOK: http.StatusCreated, http.StatusNotFound: http.StatusCreated}, empty: []int{http.StatusNotFound}, began: began})
 	return nil
 }
 

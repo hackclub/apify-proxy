@@ -38,12 +38,20 @@ func cleanHeader(h http.Header) http.Header {
 
 // forward sends the request to an already authorized upstream path.
 func (f *forwarder) forward(w http.ResponseWriter, r *http.Request, escapedPath, rawQuery string) {
-	f.forwardAs(w, r, escapedPath, rawQuery, nil, nil)
+	f.forwardAs(w, r, escapedPath, rawQuery, translation{})
 }
 
-// forwardAs also translates upstream statuses, and drops the body of the
-// upstream statuses in empty.
-func (f *forwarder) forwardAs(w http.ResponseWriter, r *http.Request, escapedPath, rawQuery string, statuses map[int]int, empty []int) {
+// translation changes an upstream response.
+type translation struct {
+	statuses map[int]int
+	// empty lists the upstream statuses whose body is dropped.
+	empty []int
+	// began runs when the response arrives. An error replaces the response.
+	began func() error
+}
+
+// forwardAs is forward with a translated response.
+func (f *forwarder) forwardAs(w http.ResponseWriter, r *http.Request, escapedPath, rawQuery string, as translation) {
 	target, err := f.client.URL(escapedPath, rawQuery)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid-path", "The request path is malformed.")
@@ -61,15 +69,20 @@ func (f *forwarder) forwardAs(w http.ResponseWriter, r *http.Request, escapedPat
 			f.client.Authorize(pr.Out.Header)
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if as.began != nil {
+				if err := as.began(); err != nil {
+					return err
+				}
+			}
 			resp.Header.Del("Set-Cookie")
-			if slices.Contains(empty, resp.StatusCode) {
+			if slices.Contains(as.empty, resp.StatusCode) {
 				_ = resp.Body.Close()
 				resp.Body, resp.ContentLength = http.NoBody, 0
 				resp.Header.Del("Content-Type")
 				resp.Header.Del("Content-Encoding")
 				resp.Header.Set("Content-Length", "0")
 			}
-			if to, ok := statuses[resp.StatusCode]; ok {
+			if to, ok := as.statuses[resp.StatusCode]; ok {
 				resp.StatusCode = to
 			}
 			return nil
@@ -85,6 +98,10 @@ func (f *forwarder) forwardAs(w http.ResponseWriter, r *http.Request, escapedPat
 const statusClientClosed = 499
 
 func writeUpstreamError(w http.ResponseWriter, ctx context.Context, log *slog.Logger, err error) {
+	if f, ok := errors.AsType[*failure](context.Cause(ctx)); ok {
+		writeError(w, f.status, f.kind, f.message)
+		return
+	}
 	if ctx.Err() != nil {
 		w.WriteHeader(statusClientClosed)
 		return

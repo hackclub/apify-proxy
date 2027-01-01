@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/grace"
 	"github.com/hackclub/apify-proxy/internal/money"
 	"github.com/hackclub/apify-proxy/internal/policy"
 	"github.com/hackclub/apify-proxy/internal/secret"
@@ -57,6 +58,8 @@ type Service struct {
 	SettleDelays []time.Duration
 	// PollEvery is how often running runs are read.
 	PollEvery time.Duration
+	// Grace holds the work that goes on after a client left.
+	Grace *grace.Group
 
 	listPage int // for tests
 }
@@ -79,11 +82,6 @@ type Pending struct {
 	Token string
 	// MaxMicros is the charge limit that fits the account's budget.
 	MaxMicros int64
-}
-
-// detach keeps bookkeeping alive when the client leaves.
-func detach(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
 // Begin records the intent to start a run, before anything is sent.
@@ -135,11 +133,33 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 }
 
 // Launch sends a recorded start. It returns the upstream response, and the run
-// when one started. The request outlives the client, because a run that
-// started must be recorded even if nobody waits for the answer.
+// when one started. It returns early when ctx ends, but the request goes on,
+// because a run that started must be recorded even if nobody waits for it.
 func (s *Service) Launch(ctx context.Context, p *Pending, path string, query url.Values, header http.Header, body []byte) (*apify.Run, *apify.Response, error) {
-	ctx, cancel := detach(ctx, 90*time.Second)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		record, cancel := s.Grace.Record(ctx)
+		defer cancel()
+		return nil, nil, errors.Join(err, s.settleStart(record, p, StateStartFailed, "the client left before the start"))
+	}
+	type answer struct {
+		run  *apify.Run
+		resp *apify.Response
+	}
+	done := make(chan answer, 1)
+	err := s.Grace.Do(ctx, 90*time.Second, func(ctx context.Context) error {
+		run, resp, err := s.launch(ctx, p, path, query, header, body)
+		done <- answer{run, resp}
+		return err
+	})
+	select {
+	case a := <-done:
+		return a.run, a.resp, err
+	default:
+		return nil, nil, err
+	}
+}
+
+func (s *Service) launch(ctx context.Context, p *Pending, path string, query url.Values, header http.Header, body []byte) (*apify.Run, *apify.Response, error) {
 	query = maps.Clone(query)
 	query.Set("maxTotalChargeUsd", money.USD(p.MaxMicros))
 	h := header.Clone()
@@ -149,6 +169,8 @@ func (s *Service) Launch(ctx context.Context, p *Pending, path string, query url
 	}
 	h.Set("User-Agent", agent+TokenMarker+p.Token)
 	resp, err := s.Client.Exchange(ctx, http.MethodPost, path, query, h, body)
+	ctx, cancel := s.Grace.Record(ctx)
+	defer cancel()
 	if err != nil {
 		if neverSent(err) {
 			return nil, nil, errors.Join(err, s.settleStart(ctx, p, StateStartFailed, "could not connect"))
@@ -263,9 +285,9 @@ func (s *Service) Observe(ctx context.Context, run *apify.Run) error {
 }
 
 func (s *Service) record(ctx context.Context, run *apify.Run, worker bool) error {
-	ctx, cancel := detach(ctx, 15*time.Second)
-	defer cancel()
-	return s.Store.InTx(ctx, func(tx pgx.Tx) error { return s.observe(ctx, tx, run, worker) })
+	return s.Grace.Do(ctx, 15*time.Second, func(ctx context.Context) error {
+		return s.Store.InTx(ctx, func(tx pgx.Tx) error { return s.observe(ctx, tx, run, worker) })
+	})
 }
 
 func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run, worker bool) error {

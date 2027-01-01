@@ -36,6 +36,7 @@ type Cache struct {
 
 // Hit is a run that answers a request. It may still be running.
 type Hit struct {
+	entry    string
 	row      string
 	version  int64
 	Run      *apify.Run
@@ -102,7 +103,7 @@ func (c *Cache) Find(ctx context.Context, key []byte, ttl time.Duration) (*Hit, 
 			}
 			continue
 		}
-		hit.row, hit.version = row, version
+		hit.entry, hit.row, hit.version = entry, row, version
 		if !hit.Run.Terminal() {
 			onlyReady, inFlight = true, hit
 			continue
@@ -116,6 +117,20 @@ func (c *Cache) Find(ctx context.Context, key []byte, ttl time.Duration) (*Hit, 
 		}
 		return hit, nil
 	}
+}
+
+// Recheck reads the run of a hit again after a wait. It returns nil when the
+// run ended without a result that others can use.
+func (c *Cache) Recheck(ctx context.Context, old *Hit) (*Hit, error) {
+	hit, err := c.check(ctx, old.Run.ID)
+	if err != nil {
+		return nil, err
+	}
+	if hit == nil {
+		return nil, c.set(ctx, old.entry, "dead")
+	}
+	hit.entry, hit.row, hit.version = old.entry, old.row, old.version
+	return hit, nil
 }
 
 // set changes the state of a live entry. A dead entry stays dead.
