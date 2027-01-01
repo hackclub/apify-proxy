@@ -69,18 +69,46 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	stop := w.start()
-	var link struct{ URL string }
-	if err := json.Unmarshal([]byte(w.send("POST", "/admin/api/connections/link", `{"purpose":"service"}`)), &link); err != nil {
-		t.Fatal(err)
-	}
-	u, err := url.Parse(link.URL)
-	if err != nil || u == nil {
-		t.Fatal(err)
-	}
-	code := w.hcb.Approve("service", u.Query().Get("scope"))
-	w.send("GET", "/oauth/hcb/callback?"+url.Values{"state": {u.Query().Get("state")}, "code": {code}}.Encode(), "")
+	w.link()
 	stop()
 	return w
+}
+
+// link connects a service user. One browser starts and finishes that.
+func (w *world) link() {
+	w.t.Helper()
+	var cookies []*http.Cookie
+	send := func(method, path, body string) []byte {
+		req, err := http.NewRequest(method, "http://"+w.addr+path, strings.NewReader(body))
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		req.SetBasicAuth("operator", "admin-password-example")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil || r == nil {
+			w.t.Fatal(err)
+		}
+		defer r.Body.Close()
+		out, err := io.ReadAll(r.Body)
+		if err != nil || r.StatusCode != http.StatusOK {
+			w.t.Fatalf("%s %s: %d %s %v", method, path, r.StatusCode, out, err)
+		}
+		cookies = r.Cookies()
+		return out
+	}
+	var page struct{ URL string }
+	if err := json.Unmarshal(send("POST", "/admin/api/connections/link", `{"purpose":"service"}`), &page); err != nil {
+		w.t.Fatal(err)
+	}
+	u, err := url.Parse(page.URL)
+	if err != nil || u == nil {
+		w.t.Fatal(err)
+	}
+	code := w.hcb.Approve("service", u.Query().Get("scope"))
+	send("GET", "/oauth/hcb/callback?"+url.Values{"state": {u.Query().Get("state")}, "code": {code}}.Encode(), "")
 }
 
 // start runs the service. The returned function stops it as a signal does and

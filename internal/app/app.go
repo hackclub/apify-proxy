@@ -119,7 +119,8 @@ func (a *App) health(w http.ResponseWriter, r *http.Request) {
 }
 
 // callback ends the OAuth flow. It is public, because the person who owns an
-// organization need not be an operator. The one-time state protects it.
+// organization need not be an operator. The one-time state protects it, and a
+// cookie too where only the browser that began may end it.
 func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
@@ -146,10 +147,21 @@ func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 		page(http.StatusBadRequest, "Not connected", "HCB did not approve the connection. Ask for a new link to try again.")
 		return
 	}
-	names, err := a.billing.FinishLink(r.Context(), q.Get("state"), q.Get("code"))
+	gone := approve.LinkCookie(a.cfg.PublicURL, billing.LinkID(q.Get("state")), "")
+	var secret string
+	c, missing := r.Cookie(gone.Name)
+	if missing == nil {
+		secret = c.Value
+	}
+	names, err := a.billing.FinishLink(r.Context(), q.Get("state"), q.Get("code"), secret)
+	if missing == nil && !errors.Is(err, billing.ErrBrowser) {
+		http.SetCookie(w, gone) // the link is used up
+	}
 	switch {
 	case err == nil:
 		page(http.StatusOK, "Connected", "Connected to "+strings.Join(names, ", ")+". You can close this page.")
+	case errors.Is(err, billing.ErrBrowser):
+		page(http.StatusForbidden, "Not connected", err.Error()+".")
 	case errors.Is(err, billing.ErrBadState), errors.Is(err, billing.ErrWrongOrg), errors.Is(err, billing.ErrScopes), errors.Is(err, billing.ErrCannotPay):
 		page(http.StatusBadRequest, "Not connected", err.Error()+".")
 	default:

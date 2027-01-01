@@ -184,12 +184,13 @@ func (e *env) account(name, org string) (id, key string) {
 
 func (e *env) connect(path, body, user string) {
 	e.t.Helper()
-	u, err := url.Parse(str(e.admin(200, "POST", path, body)["url"]))
+	b := e.operator(user)
+	u, err := url.Parse(str(b.json(200, "POST", "/admin/api"+path, body)["url"]))
 	if err != nil || u == nil {
 		e.t.Fatal(err)
 	}
 	q := url.Values{"state": {u.Query().Get("state")}, "code": {e.hcb.Approve(user, u.Query().Get("scope"))}}
-	if r := e.send("GET", "/oauth/hcb/callback?"+q.Encode(), "", nil); r.status != 200 {
+	if r := b.send("GET", "/oauth/hcb/callback?"+q.Encode(), ""); r.status != 200 {
 		e.t.Fatalf("callback %d %s", r.status, r.body)
 	}
 }

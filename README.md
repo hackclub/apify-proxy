@@ -92,7 +92,7 @@ server {
 ```
 
 - **Keep `PUBLIC_URL=https://api.example.com`**, and the redirect URL at HCB as it is. Clients get `PUBLIC_URL` as their base URL. Links to `/approve/` and the answers of HCB also go there first, and the redirect takes them to the admin hostname.
-- **Redirect, do not proxy, these paths on the API hostname.** The sign-in cookie belongs to one hostname. A sign-in that starts on `admin.example.com` must also end there.
+- **Redirect, do not proxy, these paths on the API hostname.** The cookies of sign-ins and of links for a ledger reader or a service user belong to one hostname. What starts on `admin.example.com` must also end there.
 - **Pass the `Host` header on.** The server compares it with the `Origin` of a request to refuse requests from other sites.
 - **Do not let clients reach the server directly**, or they can go around these rules.
 - **Trust this proxy** with `CLIENT_IP_HEADER=X-Forwarded-For` and `TRUSTED_PROXIES=127.0.0.1`, as [above](#put-it-behind-a-reverse-proxy).
@@ -114,6 +114,8 @@ Billing is on by default: accounts that owe money pay by themselves. The server 
      - If the proxy discovered a run that another run had started (an adopted child run) only after the change, the upgrade may assign it to the new organization, even while its parent is held under **Attention**.
      - Before you answer under **Attention** that held runs belong to an earlier organization, check in the account's ledger whether earlier manual credits already cleared that usage. The answer credits the booked usage of those runs, up to the current balance. If it was already cleared, the credit reduces what the account owes for newer work instead.
 3. Under **HCB**, connect a ledger reader: a user who can see the parent organization. Without it the proxy cannot find out what happened to a transfer whose answer was lost, and asks you instead.
+
+Only the browser in which you ask for the link of a ledger reader or a service user can finish it, within 30 minutes and once. Anywhere else the link changes nothing. To use another HCB user than your own, open the admin site in a private window and do both there. The links of **Link HCB** on an account's page work in any browser, because you send them to somebody.
 
 ## Limited tokens
 

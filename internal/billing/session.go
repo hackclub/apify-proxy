@@ -89,7 +89,7 @@ func (b *Billing) StartSession(ctx context.Context, request string) (cookie, pag
 	if err != nil {
 		return "", "", store.Translate(err)
 	}
-	page, err = b.newState(ctx, scopes[PurposeTransfer], purposeSession, nil, &id)
+	_, page, err = b.newState(ctx, scopes[PurposeTransfer], purposeSession, nil, &id, nil)
 	return cookie, page, err
 }
 

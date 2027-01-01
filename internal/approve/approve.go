@@ -127,6 +127,12 @@ func CookieName(publicURL, request string) string {
 	return name
 }
 
+// LinkCookie returns the cookie of the browser that asked for a link which
+// nobody else may finish. Each link has its own, so that several can be open.
+func LinkCookie(publicURL, link, value string) *http.Cookie {
+	return Cookie(publicURL, "link-"+link, value)
+}
+
 func (s *server) session(r *http.Request) (*billing.Session, error) {
 	id := r.PathValue("id")
 	c, err := r.Cookie(CookieName(s.PublicURL, id))

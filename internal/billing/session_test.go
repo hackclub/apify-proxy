@@ -133,7 +133,7 @@ func TestSignInBelongsToOneBrowser(t *testing.T) {
 	_, page, err = e.StartSession(e.ctx, "")
 	e.must(err)
 	state, code = e.authorize(page, "owner")
-	if _, err := e.FinishLink(e.ctx, state, code); !errors.Is(err, ErrBadState) {
+	if _, err := e.FinishLink(e.ctx, state, code, ""); !errors.Is(err, ErrBadState) {
 		t.Error(err)
 	}
 }

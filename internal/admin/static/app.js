@@ -311,7 +311,7 @@ async function connectionsPage() {
   const [{ items }, hcb] = await Promise.all([api("GET", "/connections"), api("GET", "/hcb")]);
   const link = (label, purpose) => button(label, "", async () => {
     const { url } = await api("POST", "/connections/link", { purpose });
-    return ["Open this link within 30 minutes: ", h("a", { href: url, rel: "noreferrer", target: "_blank" }, url)];
+    return ["Open this link in this browser within 30 minutes: ", h("a", { href: url, rel: "noreferrer", target: "_blank" }, url)];
   });
   return [
     h("h2", null, "HCB organizations"),

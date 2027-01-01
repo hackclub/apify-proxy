@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/hackclub/apify-proxy/internal/apify"
+	"github.com/hackclub/apify-proxy/internal/approve"
 	"github.com/hackclub/apify-proxy/internal/billing"
 	"github.com/hackclub/apify-proxy/internal/hcb"
 	"github.com/hackclub/apify-proxy/internal/money"
@@ -310,8 +311,14 @@ func (s *server) link(r *http.Request, p billing.Purpose, account string) (any, 
 	if s.Billing.HCB.ClientID == "" || s.Billing.HCB.ClientSecret == "" || s.Billing.ParentOrg == "" {
 		return nil, &problem{http.StatusConflict, "Set HCB_CLIENT_ID, HCB_CLIENT_SECRET and HCB_PARENT_ORG_ID before linking HCB."}
 	}
-	u, err := s.Billing.StartLink(r.Context(), p, account)
-	return object{"url": u}, err
+	l, err := s.Billing.StartLink(r.Context(), p, account)
+	if err != nil {
+		return nil, err
+	}
+	if l.Secret == "" {
+		return object{"url": l.URL}, nil
+	}
+	return withCookie{object{"url": l.URL}, approve.LinkCookie(s.PublicURL, l.ID, l.Secret)}, nil
 }
 
 // list runs a query and returns its rows as objects. Columns that end in

@@ -91,13 +91,15 @@ func (e *env) owe(account string, micros int64) {
 // link connects a user through the whole OAuth flow.
 func (e *env) link(p Purpose, account, user string) error {
 	e.t.Helper()
-	raw, err := e.StartLink(e.ctx, p, account)
-	e.must(err)
-	u, err := url.Parse(raw)
+	l, err := e.StartLink(e.ctx, p, account)
+	if err != nil || l == nil {
+		e.t.Fatal(err)
+	}
+	u, err := url.Parse(l.URL)
 	if err != nil || u == nil {
 		e.t.Fatal(err)
 	}
-	_, err = e.FinishLink(e.ctx, u.Query().Get("state"), e.fake.Approve(user, u.Query().Get("scope")))
+	_, err = e.FinishLink(e.ctx, u.Query().Get("state"), e.fake.Approve(user, u.Query().Get("scope")), l.Secret)
 	return err
 }
 

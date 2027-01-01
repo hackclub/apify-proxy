@@ -39,6 +39,7 @@ var scopes = map[Purpose]string{
 // Errors of the linking flow.
 var (
 	ErrBadState = errors.New("this link has expired or was used before; ask for a new one")
+	ErrBrowser  = errors.New("this link works only in the browser that asked for it; open it there, or ask for a new one here")
 	ErrWrongOrg = errors.New("this HCB user is not in the organization")
 	ErrNoOrg    = errors.New("the account has no HCB organization")
 	ErrPurpose  = errors.New("unknown connection purpose")
@@ -60,47 +61,76 @@ func hash(s string) []byte {
 	return sum[:]
 }
 
-// StartLink returns the HCB page where a person approves a connection. The
-// account is only needed for PurposeTransfer.
-func (b *Billing) StartLink(ctx context.Context, p Purpose, account string) (string, error) {
+// Link is the start of a connection.
+type Link struct {
+	// URL is the HCB page where a person approves.
+	URL string
+	// ID tells the open links of one browser apart. It is no secret.
+	ID string
+	// Secret is for a cookie of the browser that asked for the link, and for
+	// nothing else. It is empty if another person may finish the link.
+	Secret string
+}
+
+// LinkID returns the ID of the link with an OAuth state.
+func LinkID(state string) string { return hex.EncodeToString(hash(state)[:8]) }
+
+// StartLink begins a connection. The account is only needed for
+// PurposeTransfer, whose link an operator sends to a person in the
+// organization. The others replace what all accounts depend on, so only the
+// browser that asked for one can finish it.
+func (b *Billing) StartLink(ctx context.Context, p Purpose, account string) (*Link, error) {
 	scope, ok := scopes[p]
 	if !ok {
-		return "", ErrPurpose
+		return nil, ErrPurpose
 	}
 	var owner *string
+	var browser []byte
+	l := &Link{}
 	if p == PurposeTransfer {
 		a, err := b.Store.Account(ctx, account)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if a.HCBOrgID == "" {
-			return "", ErrNoOrg
+			return nil, ErrNoOrg
 		}
 		owner = &a.ID
+	} else {
+		var err error
+		if l.Secret, err = secret.Random(32); err != nil {
+			return nil, err
+		}
+		browser = hash(l.Secret)
 	}
-	return b.newState(ctx, scope, string(p), owner, nil)
+	state, page, err := b.newState(ctx, scope, string(p), owner, nil, browser)
+	if err != nil {
+		return nil, err
+	}
+	l.URL, l.ID = page, LinkID(state)
+	return l, nil
 }
 
-// newState records the start of an OAuth flow and returns its HCB page.
-func (b *Billing) newState(ctx context.Context, scope, purpose string, account, session *string) (string, error) {
-	state, err := secret.Random(32)
-	if err != nil {
-		return "", err
+// newState records the start of an OAuth flow and returns its state and its HCB
+// page.
+func (b *Billing) newState(ctx context.Context, scope, purpose string, account, session *string, browser []byte) (state, page string, err error) {
+	if state, err = secret.Random(32); err != nil {
+		return "", "", err
 	}
 	verifier, err := secret.Random(32)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	sealed, err := b.Box.Seal(verifier, verifierContext(state))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	_, err = b.Store.Pool.Exec(ctx, "INSERT INTO oauth_states (state_hash, purpose, account_id, session_id, verifier, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
-		hash(state), purpose, account, session, sealed, time.Now().Add(linkTTL))
+	_, err = b.Store.Pool.Exec(ctx, "INSERT INTO oauth_states (state_hash, purpose, account_id, session_id, browser_hash, verifier, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		hash(state), purpose, account, session, browser, sealed, time.Now().Add(linkTTL))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return b.HCB.AuthorizeURL(scope, state, verifier), nil
+	return state, b.HCB.AuthorizeURL(scope, state, verifier), nil
 }
 
 func verifierContext(state string) string { return "oauth_states/" + hex.EncodeToString(hash(state)) }
@@ -129,16 +159,21 @@ func (b *Billing) exchange(ctx context.Context, scope, state, code string, seale
 }
 
 // FinishLink stores the connection that a person approved, and returns the
-// names of its organizations.
-func (b *Billing) FinishLink(ctx context.Context, state, code string) ([]string, error) {
+// names of its organizations. The cookie is the secret of the link, if the
+// browser has one. With a wrong one nothing changes, and the right browser can
+// still finish.
+func (b *Billing) FinishLink(ctx context.Context, state, code, cookie string) ([]string, error) {
 	var p Purpose
 	var account *string
 	var verifier []byte
 	// Deleting the state makes it work once.
-	err := b.Store.Pool.QueryRow(ctx, "DELETE FROM oauth_states WHERE state_hash = $1 RETURNING CASE WHEN expires_at > now() THEN purpose ELSE '' END, account_id, verifier",
-		hash(state)).Scan(&p, &account, &verifier)
+	err := b.Store.Pool.QueryRow(ctx, `DELETE FROM oauth_states WHERE state_hash = $1 AND (purpose = 'transfer' OR browser_hash = $2)
+		RETURNING CASE WHEN expires_at > now() THEN purpose ELSE '' END, account_id, verifier`, hash(state), hash(cookie)).Scan(&p, &account, &verifier)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, b.refusal(ctx, state)
+	}
 	scope, known := scopes[p]
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !known) {
+	if err == nil && !known {
 		return nil, ErrBadState
 	}
 	if err != nil {
@@ -193,6 +228,19 @@ func (b *Billing) FinishLink(ctx context.Context, state, code string) ([]string,
 		names[i] = o.Name
 	}
 	return names, nil
+}
+
+// refusal says why a link could not be finished.
+func (b *Billing) refusal(ctx context.Context, state string) error {
+	var open bool
+	err := b.Store.Pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM oauth_states WHERE state_hash = $1 AND purpose IN ('service', 'ledger') AND expires_at > now())", hash(state)).Scan(&open)
+	if err != nil {
+		return err
+	}
+	if open {
+		return ErrBrowser
+	}
+	return ErrBadState
 }
 
 const removed = "status = 'removed', access_token = '', refresh_token = '', updated_at = now()"

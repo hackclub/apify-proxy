@@ -20,9 +20,13 @@ func TestLinkAsksForExactScopes(t *testing.T) {
 		if p == PurposeTransfer {
 			account = a
 		}
-		raw, err := e.StartLink(e.ctx, p, account)
+		l, err := e.StartLink(e.ctx, p, account)
 		if err != nil {
 			t.Fatal(err)
+		}
+		raw := l.URL
+		if (l.Secret == "") != (p == PurposeTransfer) || (l.Secret != "" && strings.Contains(raw, l.Secret)) {
+			t.Errorf("%s: wrong secret", p)
 		}
 		u, err := url.Parse(raw)
 		if err != nil || u == nil {
@@ -42,28 +46,28 @@ func TestLinkStateWorksOnceAndExpires(t *testing.T) {
 	e := newEnv(t)
 	a := e.account("Alpha", "org_child1", 0)
 	start := func() string {
-		raw, err := e.StartLink(e.ctx, PurposeTransfer, a)
+		l, err := e.StartLink(e.ctx, PurposeTransfer, a)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, state, _ := strings.Cut(raw, "state=")
+		_, state, _ := strings.Cut(l.URL, "state=")
 		state, _, _ = strings.Cut(state, "&")
 		return state
 	}
 	const scopes = "restricted organizations:read transfers:write transactions:write"
 	state := start()
-	if _, err := e.FinishLink(e.ctx, state, e.fake.Approve("owner", scopes)); err != nil {
+	if _, err := e.FinishLink(e.ctx, state, e.fake.Approve("owner", scopes), ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.FinishLink(e.ctx, state, e.fake.Approve("owner", scopes)); !errors.Is(err, ErrBadState) {
+	if _, err := e.FinishLink(e.ctx, state, e.fake.Approve("owner", scopes), ""); !errors.Is(err, ErrBadState) {
 		t.Errorf("state used twice: %v", err)
 	}
 	state = start()
 	e.exec("UPDATE oauth_states SET expires_at = now() - interval '1 second'")
-	if _, err := e.FinishLink(e.ctx, state, e.fake.Approve("owner", scopes)); !errors.Is(err, ErrBadState) {
+	if _, err := e.FinishLink(e.ctx, state, e.fake.Approve("owner", scopes), ""); !errors.Is(err, ErrBadState) {
 		t.Errorf("expired state: %v", err)
 	}
-	if _, err := e.FinishLink(e.ctx, "forged", e.fake.Approve("owner", scopes)); !errors.Is(err, ErrBadState) {
+	if _, err := e.FinishLink(e.ctx, "forged", e.fake.Approve("owner", scopes), ""); !errors.Is(err, ErrBadState) {
 		t.Errorf("forged state: %v", err)
 	}
 	if n := e.num("SELECT count(*) FROM oauth_states WHERE encode(state_hash, 'escape') LIKE '%' || $1 || '%'", state); n != 0 {
