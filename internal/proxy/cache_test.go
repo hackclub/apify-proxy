@@ -139,7 +139,7 @@ func (e *env) age(d time.Duration) {
 	e.t.Helper()
 	e.fake.Age(d)
 	if _, err := e.store.Pool.Exec(e.ctx, `UPDATE runs SET started_at = started_at - $1::interval, finished_at = finished_at - $1::interval,
-		created_at = created_at - $1::interval`, d); err != nil {
+		created_at = created_at - $1::interval, check_at = check_at - $1::interval`, d); err != nil {
 		e.t.Fatal(err)
 	}
 }

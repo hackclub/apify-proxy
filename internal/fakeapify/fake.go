@@ -92,6 +92,13 @@ func (s *Server) id(prefix string) string {
 	return fmt.Sprintf("%s%06d", prefix, s.n)
 }
 
+// Change sets hooks while the fake is in use.
+func (s *Server) Change(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f()
+}
+
 // Requests returns what was received so far.
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
@@ -339,8 +346,11 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request, seg []string, body
 
 func (s *Server) startHTTP(w http.ResponseWriter, r *http.Request, actor, task string, body []byte) {
 	o := Outcome{}
-	if s.Plan != nil {
-		o = s.Plan(actor, body)
+	s.mu.Lock()
+	plan := s.Plan
+	s.mu.Unlock()
+	if plan != nil {
+		o = plan(actor, body)
 	}
 	s.mu.Lock()
 	run := s.start(actor, task, body, r.UserAgent(), o)

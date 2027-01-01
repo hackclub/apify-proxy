@@ -348,14 +348,37 @@ func (h *Handler) run(c *call) error {
 		return h.reopen(c, id, "reboot")
 	case policy.RunResurrect:
 		return h.reopen(c, id, "resurrect")
+	case policy.RunDelete:
+		return h.deleteRun(c, id, path)
 	default:
-		if c.m.Kind == policy.RunDelete {
-			if err := h.Runs.Invalidate(c.ctx, id); err != nil {
-				return err
-			}
-		}
 		return h.forward(c, path)
 	}
+}
+
+// deleteRun refuses until the cost is final, because Apify forgets the cost
+// together with the run.
+func (h *Handler) deleteRun(c *call, id, path string) error {
+	ok, err := h.Runs.Settled(c.ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fail(http.StatusConflict, "run-not-settled", "The cost of this run is not final yet. Delete it a day after it ends.")
+	}
+	if err := h.Runs.Invalidate(c.ctx, id); err != nil {
+		return err
+	}
+	b, err := h.fetch(c, http.MethodDelete, path, c.query, nil)
+	if err != nil {
+		return err
+	}
+	if b.Status/100 == 2 {
+		if err := h.tenants.HideRun(c.ctx, id); err != nil {
+			return err
+		}
+	}
+	writeBuffered(c.w, b)
+	return nil
 }
 
 // writeRun sends a run object. A reader who does not own the run sees neither

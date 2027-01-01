@@ -1,0 +1,199 @@
+package runs
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"apify-proxy/internal/apify"
+	"apify-proxy/internal/store"
+)
+
+const (
+	// startGrace is longer than any start request can take.
+	startGrace = 5 * time.Minute
+	// absentAfter is how old an uncertain start must be before its absence
+	// from a complete list proves that it never ran.
+	absentAfter = 10 * time.Minute
+	// listSlack covers clock differences and slow listings.
+	listSlack       = 10 * time.Minute
+	defaultListPage = 1000
+	maxListPages    = 1000
+)
+
+// Reconcile compares the runs in the shared Apify account with the database.
+// It finds runs whose start was not confirmed, runs started by other runs, and
+// runs that nobody started through the proxy.
+func (s *Service) Reconcile(ctx context.Context) error {
+	err := s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `WITH stale AS (UPDATE runs SET state = 'uncertain', last_error = 'the proxy stopped during the start'
+				WHERE state = 'starting' AND created_at < now() - make_interval(secs => $1) RETURNING id)
+			UPDATE cache_entries SET state = 'dead' WHERE run_id IN (SELECT id FROM stale)`, startGrace.Seconds())
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	var began, since time.Time
+	err = s.Store.Pool.QueryRow(ctx, `SELECT now(), least(
+			(SELECT covered_until FROM reconcile_cursor),
+			(SELECT min(created_at) FROM runs WHERE state = 'uncertain')) - make_interval(secs => $1)`, listSlack.Seconds()).Scan(&began, &since)
+	if err != nil {
+		return err
+	}
+	if err := s.scan(ctx, since); err != nil {
+		return err
+	}
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		// A complete list without the run means that it never started.
+		if _, err := tx.Exec(ctx, `UPDATE runs SET state = 'start_failed', last_error = 'Apify has no such run'
+			WHERE state = 'uncertain' AND created_at < $1`, began.Add(-absentAfter)); err != nil {
+			return err
+		}
+		if err := adoptChildren(ctx, tx); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "UPDATE reconcile_cursor SET covered_until = greatest(covered_until, $1)", began)
+		return err
+	})
+}
+
+// scan reads the whole upstream list since a moment, oldest first, so that
+// parents come before the runs they started.
+func (s *Service) scan(ctx context.Context, since time.Time) error {
+	limit := s.listPage
+	if limit == 0 {
+		limit = defaultListPage
+	}
+	for page := range maxListPages {
+		var list struct {
+			Items []apify.Run `json:"items"`
+		}
+		q := url.Values{"startedAfter": {since.UTC().Format("2006-01-02T15:04:05.000Z")}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(page * limit)}}
+		if err := s.Client.JSON(ctx, http.MethodGet, "/v2/actor-runs", q, &list); err != nil {
+			return err
+		}
+		ids := make([]string, len(list.Items))
+		for i, r := range list.Items {
+			ids[i] = r.ID
+		}
+		rows, err := s.Store.Pool.Query(ctx, `SELECT id FROM unnest($1::text[]) WITH ORDINALITY AS t(id, n)
+			WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.apify_run_id = t.id)
+			  AND NOT EXISTS (SELECT 1 FROM unattributed_runs u WHERE u.apify_run_id = t.id) ORDER BY n`, ids)
+		if err != nil {
+			return err
+		}
+		unknown, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		for _, id := range unknown {
+			if err := s.identify(ctx, id); err != nil {
+				return err
+			}
+		}
+		if len(list.Items) < limit {
+			return nil
+		}
+	}
+	return errIncomplete
+}
+
+// identify finds out who pays for an unknown upstream run.
+func (s *Service) identify(ctx context.Context, id string) error {
+	// The list leaves out the client details that identify a run.
+	run, err := s.Client.Run(ctx, id, 0)
+	if apify.IsStatus(err, http.StatusNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if token := startToken(run.Meta.UserAgent); token != "" {
+		var row string
+		err := s.Store.Pool.QueryRow(ctx, "SELECT id FROM runs WHERE start_token = $1", token).Scan(&row)
+		if err == nil {
+			return s.attach(ctx, row, run)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		var cost *int64
+		if n, err := run.CostMicros(); err == nil {
+			cost = &n
+		}
+		s.Log.Warn("found a run that was not started through the proxy", "apify_run", id, "parent", run.Meta.ActorRunID)
+		_, err := tx.Exec(ctx, `INSERT INTO unattributed_runs (apify_run_id, actor_id, parent_run_id, started_at, cost_micros)
+			VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, id, run.ActID, run.Meta.ActorRunID, run.StartedAt, cost)
+		if err != nil {
+			return err
+		}
+		return adoptChildren(ctx, tx)
+	})
+}
+
+// startToken returns the last token in a User-Agent. Anything before it came
+// from the client.
+func startToken(agent string) string {
+	i := strings.LastIndex(agent, TokenMarker)
+	if i < 0 {
+		return ""
+	}
+	return agent[i+len(TokenMarker):]
+}
+
+const insertAdopted = `INSERT INTO runs (account_id, api_key_id, apify_run_id, actor_id, parent_run_id, state, started_at, check_at)
+	SELECT account_id, api_key_id, apify_run_id, actor_id, nullif(parent_run_id, ''), 'running', started_at, now() FROM adopted
+	ON CONFLICT (apify_run_id) DO NOTHING`
+
+// adoptChildren gives open runs to the account that owns their parent run,
+// level by level.
+func adoptChildren(ctx context.Context, tx pgx.Tx) error {
+	for {
+		tag, err := tx.Exec(ctx, `WITH adopted AS (
+			UPDATE unattributed_runs u SET resolved_at = now(), resolution = 'assigned' FROM runs r
+			WHERE u.resolved_at IS NULL AND u.parent_run_id <> '' AND r.apify_run_id = u.parent_run_id
+			RETURNING r.account_id, r.api_key_id, u.apify_run_id, u.actor_id, u.parent_run_id, u.started_at) `+insertAdopted)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+	}
+}
+
+// Assign bills an unattributed run, and the runs it started, to an account.
+func (s *Service) Assign(ctx context.Context, apifyRunID, account string) error {
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `WITH adopted AS (
+			UPDATE unattributed_runs u SET resolved_at = now(), resolution = 'assigned' FROM accounts a
+			WHERE u.resolved_at IS NULL AND u.apify_run_id = $1 AND a.id = $2
+			RETURNING a.id AS account_id, NULL::uuid AS api_key_id, u.apify_run_id, u.actor_id, u.parent_run_id, u.started_at) `+insertAdopted,
+			apifyRunID, account)
+		if err != nil {
+			return store.Translate(err)
+		}
+		if tag.RowsAffected() == 0 {
+			return store.ErrNotFound
+		}
+		return adoptChildren(ctx, tx)
+	})
+}
+
+// Dismiss leaves an unattributed run with the shared account.
+func (s *Service) Dismiss(ctx context.Context, apifyRunID string) error {
+	tag, err := s.Store.Pool.Exec(ctx, "UPDATE unattributed_runs SET resolved_at = now(), resolution = 'dismissed' WHERE apify_run_id = $1 AND resolved_at IS NULL", apifyRunID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}

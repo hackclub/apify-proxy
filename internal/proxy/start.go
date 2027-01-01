@@ -13,6 +13,7 @@ import (
 
 	"apify-proxy/internal/apify"
 	"apify-proxy/internal/cache"
+	"apify-proxy/internal/money"
 	"apify-proxy/internal/policy"
 	"apify-proxy/internal/runs"
 	"apify-proxy/internal/tenant"
@@ -110,6 +111,38 @@ const (
 	maxConflicts = 10
 )
 
+// runMax is the most that one run of the caller may cost.
+func (h *Handler) runMax(c *call) int64 {
+	if c.id.RunMaxMicros != nil {
+		return *c.id.RunMaxMicros
+	}
+	return h.Runs.RunMaxMicros
+}
+
+// requestedLimit reads maxTotalChargeUsd. It returns zero when it is absent.
+func requestedLimit(query url.Values) (int64, error) {
+	values, ok := query["maxTotalChargeUsd"]
+	if !ok {
+		return 0, nil
+	}
+	if len(values) == 1 {
+		if n, err := money.ParseUSD(values[0]); err == nil && n > 0 {
+			return n, nil
+		}
+	}
+	return 0, fail(http.StatusBadRequest, "invalid-value", "maxTotalChargeUsd must be one positive number.")
+}
+
+// chargeLimit is the limit of a new run: what the client asked for, within
+// what the account allows.
+func (h *Handler) chargeLimit(c *call, query url.Values) (int64, error) {
+	n, err := requestedLimit(query)
+	if limit := h.runMax(c); err == nil && (n == 0 || n > limit) {
+		n = limit
+	}
+	return n, err
+}
+
 // startRun handles async starts and both sync forms. A sync request becomes an
 // async start plus a wait, because the upstream sync endpoints do not say
 // which run they started.
@@ -127,6 +160,11 @@ func (h *Handler) startRun(c *call) error {
 		return err
 	}
 	query, _ := url.ParseQuery(c.query)
+	limit, err := h.chargeLimit(c, query)
+	if err != nil {
+		return err
+	}
+	query.Set("maxTotalChargeUsd", money.USD(limit))
 	p := h.plan(c, t, query, body)
 	for follows, conflicts := 0, 0; ; {
 		if p.read && follows < maxFollows {
@@ -139,7 +177,7 @@ func (h *Handler) startRun(c *call) error {
 				continue
 			}
 		}
-		run, resp, err := h.launch(c, t, query, body, p)
+		run, resp, err := h.launch(c, t, query, body, p, limit)
 		if errors.Is(err, runs.ErrInFlight) {
 			if conflicts++; follows >= maxFollows || conflicts >= maxConflicts {
 				p.key = nil
@@ -211,8 +249,8 @@ func (h *Handler) fromCache(c *call, p *plan, query url.Values, deadline time.Ti
 	return cacheAnswered, h.answerAsync(c, hit.Run.ID, query, hit.Response, redactRun)
 }
 
-func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use plan) (*apify.Run, *apify.Response, error) {
-	p, err := h.Runs.Begin(c.ctx, runs.Spec{AccountID: c.id.AccountID, KeyID: c.id.KeyID, ActorID: t.actorID, TaskID: t.taskID, CacheKey: use.key, Refresh: !use.read})
+func (h *Handler) launch(c *call, t *target, query url.Values, body []byte, use plan, limit int64) (*apify.Run, *apify.Response, error) {
+	p, err := h.Runs.Begin(c.ctx, runs.Spec{AccountID: c.id.AccountID, KeyID: c.id.KeyID, ActorID: t.actorID, TaskID: t.taskID, MaxMicros: limit, CacheKey: use.key, Refresh: !use.read})
 	if err != nil {
 		return nil, nil, startError(err)
 	}
@@ -236,6 +274,8 @@ func startError(err error) error {
 	switch {
 	case errors.Is(err, runs.ErrSuspended):
 		return fail(http.StatusPaymentRequired, "account-suspended", "This account is suspended. Contact the proxy operator.")
+	case errors.Is(err, runs.ErrOverLimit):
+		return fail(http.StatusPaymentRequired, "spend-limit-reached", "This account has reached its monthly spend limit. Contact the proxy operator.")
 	case errors.Is(err, runs.ErrUnconfirmed):
 		return fail(http.StatusBadGateway, "run-start-unconfirmed", "Apify did not confirm the start. The run may exist, so check before you start it again.")
 	}
@@ -365,7 +405,17 @@ func (h *Handler) reopen(c *call, runID, op string) error {
 	if err != nil {
 		return err
 	}
-	if err := h.Runs.Reopen(c.ctx, runID); err != nil {
+	if c.m.Kind == policy.RunResurrect {
+		requested, err := requestedLimit(query)
+		if err != nil {
+			return err
+		}
+		limit, err := h.Runs.Resurrect(c.ctx, runID, h.runMax(c), requested)
+		if err != nil {
+			return startError(err)
+		}
+		query.Set("maxTotalChargeUsd", money.USD(limit))
+	} else if err := h.Runs.Reopen(c.ctx, runID); err != nil {
 		return startError(err)
 	}
 	// Like a start, this must be recorded even if the client leaves.

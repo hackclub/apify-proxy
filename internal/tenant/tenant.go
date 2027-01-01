@@ -125,7 +125,7 @@ func (t *Tenants) RunStorage(ctx context.Context, runID, kind string) (string, e
 func (t *Tenants) LastRun(ctx context.Context, account, actorID, taskID, status, origin string) (string, error) {
 	var id string
 	err := t.Store.Pool.QueryRow(ctx, `SELECT apify_run_id FROM runs
-		WHERE account_id = $1 AND apify_run_id IS NOT NULL AND ($2 = '' OR actor_id = $2) AND ($3 = '' OR task_id = $3)
+		WHERE account_id = $1 AND apify_run_id IS NOT NULL AND snapshot IS NOT NULL AND ($2 = '' OR actor_id = $2) AND ($3 = '' OR task_id = $3)
 		  AND ($4 = '' OR apify_status = $4) AND ($5 = '' OR snapshot->'meta'->>'origin' = $5)
 		ORDER BY started_at DESC NULLS LAST, created_at DESC LIMIT 1`, account, actorID, taskID, status, origin).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -176,6 +176,12 @@ func (t *Tenants) RemoveStorage(ctx context.Context, kind, id string) error {
 		_, err := tx.Exec(ctx, "DELETE FROM resources WHERE kind = $1 AND id = $2", kind, id)
 		return err
 	})
+}
+
+// HideRun removes a deleted run from lists. Its costs stay.
+func (t *Tenants) HideRun(ctx context.Context, runID string) error {
+	_, err := t.Store.Pool.Exec(ctx, "UPDATE runs SET snapshot = NULL WHERE apify_run_id = $1", runID)
+	return err
 }
 
 // RunSnapshot keeps the fields that run lists show.

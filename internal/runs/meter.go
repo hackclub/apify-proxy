@@ -1,0 +1,263 @@
+package runs
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"apify-proxy/internal/apify"
+	"apify-proxy/internal/store"
+)
+
+const (
+	// lease is how long a worker owns a due run. A crash delays the next try
+	// by this much.
+	lease = 2 * time.Minute
+	// costRetry is the wait when a finished run has no cost yet.
+	costRetry    = 10 * time.Minute
+	checkBatch   = 50
+	checkWorkers = 8
+)
+
+// Problems that an operator must resolve.
+const (
+	ProblemMissing = "The run no longer exists at Apify and its cost is unknown."
+)
+
+// MonthSpend returns what an account has spent this UTC month plus what its
+// open runs may still cost. It leaves out the run row in except.
+func MonthSpend(ctx context.Context, db store.DB, account, except string) (int64, error) {
+	var n int64
+	err := db.QueryRow(ctx, `SELECT coalesce(sum(CASE
+			WHEN state = 'start_failed' THEN 0
+			WHEN state = 'finished' AND cost_micros IS NOT NULL THEN cost_micros
+			ELSE greatest(reserved_micros, cost_micros) END), 0)::bigint
+		FROM runs WHERE account_id = $1 AND counted_at >= date_trunc('month', now(), 'UTC') AND id::text <> $2`, account, except).Scan(&n)
+	return n, err
+}
+
+// lockBudget locks an active account and returns its monthly limit.
+func lockBudget(ctx context.Context, tx pgx.Tx, account string) (int64, error) {
+	var status string
+	var limit int64
+	err := tx.QueryRow(ctx, "SELECT status, spend_limit_micros FROM accounts WHERE id = $1 FOR UPDATE", account).Scan(&status, &limit)
+	if err != nil {
+		return 0, store.Translate(err)
+	}
+	if status != store.AccountActive {
+		return 0, ErrSuspended
+	}
+	return limit, nil
+}
+
+// schedule decides when to read a run again, and records its cost when due.
+func (s *Service) schedule(ctx context.Context, tx pgx.Tx, row, account string, run *apify.Run, finished *time.Time) error {
+	now := time.Now()
+	if finished == nil {
+		_, err := tx.Exec(ctx, "UPDATE runs SET check_at = $2, problem = '' WHERE id = $1", row, now.Add(s.PollEvery))
+		return err
+	}
+	stage := 0
+	for stage < len(s.SettleDelays) && !finished.Add(s.SettleDelays[stage]).After(now) {
+		stage++
+	}
+	var next *time.Time
+	if stage < len(s.SettleDelays) {
+		at := finished.Add(s.SettleDelays[stage])
+		next = &at
+	}
+	if stage > 0 || len(s.SettleDelays) == 0 {
+		cost, err := run.CostMicros()
+		if err != nil {
+			s.Log.Warn("run has no usable cost yet", "apify_run", run.ID, "err", err)
+			at := now.Add(costRetry)
+			next = &at
+		} else if err := setCost(ctx, tx, row, account, cost); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, "UPDATE runs SET check_at = $2, problem = '' WHERE id = $1", row, next)
+	return err
+}
+
+// setCost records a new cost and bills only the difference. The caller holds
+// the lock on the run.
+func setCost(ctx context.Context, tx pgx.Tx, row, account string, cost int64) error {
+	var old *int64
+	if err := tx.QueryRow(ctx, "SELECT cost_micros FROM runs WHERE id = $1", row).Scan(&old); err != nil {
+		return err
+	}
+	kind, delta := "usage", cost
+	if old != nil {
+		kind, delta = "adjustment", cost-*old
+	}
+	if delta != 0 {
+		if _, err := tx.Exec(ctx, "INSERT INTO ledger_entries (account_id, kind, amount_micros, run_id) VALUES ($1, $2, $3, $4)", account, kind, delta, row); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, "UPDATE runs SET cost_micros = $2 WHERE id = $1", row, cost)
+	return err
+}
+
+// Settled reports whether the cost of a run is final.
+func (s *Service) Settled(ctx context.Context, apifyRunID string) (bool, error) {
+	var ok bool
+	err := s.Store.Pool.QueryRow(ctx, `SELECT state = 'finished' AND check_at IS NULL AND problem = '' AND cost_micros IS NOT NULL
+		FROM runs WHERE apify_run_id = $1`, apifyRunID).Scan(&ok)
+	return ok, store.Translate(err)
+}
+
+// ResolveCost sets the cost of a run that upstream can no longer report.
+func (s *Service) ResolveCost(ctx context.Context, apifyRunID string, cost int64) error {
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		var row, account string
+		err := tx.QueryRow(ctx, "SELECT id, account_id FROM runs WHERE apify_run_id = $1 AND problem <> '' FOR UPDATE", apifyRunID).Scan(&row, &account)
+		if err != nil {
+			return store.Translate(err)
+		}
+		if err := setCost(ctx, tx, row, account, cost); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "UPDATE runs SET problem = '', check_at = NULL WHERE id = $1", row)
+		return err
+	})
+}
+
+// CheckDue reads every due run upstream: to see whether it ended, to record
+// its cost, and to stop it when it costs more than it may. Several workers can
+// run at once.
+func (s *Service) CheckDue(ctx context.Context) (int, error) {
+	total := 0
+	for ctx.Err() == nil {
+		rows, err := s.Store.Pool.Query(ctx, `UPDATE runs SET check_at = now() + make_interval(secs => $1) WHERE id IN (
+				SELECT id FROM runs WHERE check_at <= now() AND apify_run_id IS NOT NULL ORDER BY check_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+			RETURNING apify_run_id`, lease.Seconds(), checkBatch)
+		if err != nil {
+			return total, err
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return total, err
+		}
+		work := make(chan string)
+		var wg sync.WaitGroup
+		for range min(checkWorkers, len(ids)) {
+			wg.Go(func() {
+				for id := range work {
+					if err := s.check(ctx, id); err != nil {
+						s.Log.Warn("run check failed; it will be tried again", "apify_run", id, "err", err)
+					}
+				}
+			})
+		}
+		for _, id := range ids {
+			work <- id
+		}
+		close(work)
+		wg.Wait()
+		if total += len(ids); len(ids) < checkBatch {
+			break
+		}
+	}
+	return total, ctx.Err()
+}
+
+func (s *Service) check(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	run, err := s.Client.Run(ctx, id, 0)
+	if apify.IsStatus(err, http.StatusNotFound) {
+		return s.vanished(ctx, id)
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.Observe(ctx, run); err != nil {
+		return err
+	}
+	if run.Terminal() {
+		return nil
+	}
+	cost, err := run.CostMicros()
+	if err != nil {
+		return nil // costs of running runs are best effort
+	}
+	var limit int64
+	if err := s.Store.Pool.QueryRow(ctx, "SELECT reserved_micros FROM runs WHERE apify_run_id = $1", id).Scan(&limit); err != nil {
+		return err
+	}
+	if limit == 0 || cost <= limit {
+		return nil
+	}
+	// Apify enforces the charge limit only for some pricing models.
+	s.Log.Warn("aborting a run that costs more than its limit", "apify_run", id, "cost_micros", cost, "limit_micros", limit)
+	resp, err := s.Client.Exchange(ctx, http.MethodPost, "/v2/actor-runs/"+url.PathEscape(id)+"/abort", nil, nil, nil)
+	if err != nil {
+		return err
+	}
+	if resp.Status/100 != 2 {
+		return &apify.Error{Response: *resp}
+	}
+	return nil
+}
+
+// vanished handles a run that upstream does not know any more.
+func (s *Service) vanished(ctx context.Context, id string) error {
+	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		if err := invalidate(ctx, tx, id); err != nil {
+			return err
+		}
+		// A cost read after the end stays final. Anything else is a guess.
+		_, err := tx.Exec(ctx, `UPDATE runs SET check_at = NULL,
+				problem = CASE WHEN state = 'finished' AND cost_micros IS NOT NULL THEN '' ELSE $2 END,
+				state = 'finished', finished_at = coalesce(finished_at, now()) WHERE apify_run_id = $1`, id, ProblemMissing)
+		return err
+	})
+}
+
+// Resurrect reserves budget for a finished run that starts again, and returns
+// its new total charge limit. The limit includes what the run has cost so far.
+func (s *Service) Resurrect(ctx context.Context, apifyRunID string, runMax, requested int64) (int64, error) {
+	var limit int64
+	err := s.Store.InTx(ctx, func(tx pgx.Tx) error {
+		var row, account string
+		err := tx.QueryRow(ctx, "SELECT id, account_id FROM runs WHERE apify_run_id = $1", apifyRunID).Scan(&row, &account)
+		if err != nil {
+			return store.Translate(err)
+		}
+		budget, err := lockBudget(ctx, tx, account)
+		if err != nil {
+			return err
+		}
+		var cost int64
+		if err := tx.QueryRow(ctx, "SELECT coalesce(cost_micros, 0) FROM runs WHERE id = $1 FOR UPDATE", row).Scan(&cost); err != nil {
+			return err
+		}
+		others, err := MonthSpend(ctx, tx, account, row)
+		if err != nil {
+			return err
+		}
+		limit = cost + runMax
+		if requested > 0 {
+			limit = min(limit, requested)
+		}
+		if limit = min(limit, budget-others); limit <= cost {
+			return ErrOverLimit
+		}
+		if err := invalidate(ctx, tx, apifyRunID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL, reserved_micros = $2, counted_at = now(),
+			check_at = now() + make_interval(secs => $3), problem = '' WHERE id = $1`, row, limit, s.PollEvery.Seconds())
+		return err
+	})
+	return limit, err
+}
+
+var errIncomplete = errors.New("the run list is incomplete")

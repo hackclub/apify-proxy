@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"apify-proxy/internal/apify"
+	"apify-proxy/internal/money"
 	"apify-proxy/internal/policy"
 	"apify-proxy/internal/secret"
 	"apify-proxy/internal/store"
@@ -35,6 +37,8 @@ const TokenMarker = "apify-proxy-run/"
 var (
 	// ErrSuspended refuses a start for a suspended account.
 	ErrSuspended = errors.New("account is suspended")
+	// ErrOverLimit refuses a start that the monthly limit has no room for.
+	ErrOverLimit = errors.New("monthly spend limit reached")
 	// ErrUnconfirmed reports a start whose outcome is unknown.
 	ErrUnconfirmed = errors.New("the run may have started, but Apify did not confirm it")
 	// ErrInFlight reports that an equal run is already in flight.
@@ -46,12 +50,23 @@ type Service struct {
 	Store  *store.Store
 	Client *apify.Client
 	Log    *slog.Logger
+	// RunMaxMicros is the charge limit of a run unless the account has its own.
+	RunMaxMicros int64
+	// SettleDelays are the times after the end of a run at which its cost is
+	// read. Apify can correct a cost for some time. The last one is final.
+	SettleDelays []time.Duration
+	// PollEvery is how often running runs are read.
+	PollEvery time.Duration
+
+	listPage int // for tests
 }
 
 // Spec describes a run to start.
 type Spec struct {
 	AccountID, KeyID string
 	ActorID, TaskID  string
+	// MaxMicros is the charge limit of the run.
+	MaxMicros int64
 	// CacheKey shares the result with equal requests. Nil keeps it private.
 	CacheKey []byte
 	// Refresh takes the key over from an equal run that holds it.
@@ -62,7 +77,8 @@ type Spec struct {
 type Pending struct {
 	ID    string
 	Token string
-	Spec  Spec
+	// MaxMicros is the charge limit that fits the account's budget.
+	MaxMicros int64
 }
 
 // detach keeps bookkeeping alive when the client leaves.
@@ -76,19 +92,26 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Pending{Token: token, Spec: spec}
+	p := &Pending{Token: token}
 	err = s.Store.InTx(ctx, func(tx pgx.Tx) error {
-		var status string
-		if err := tx.QueryRow(ctx, "SELECT status FROM accounts WHERE id = $1 FOR UPDATE", spec.AccountID).Scan(&status); err != nil {
-			return store.Translate(err)
+		// The lock makes concurrent starts see each other's reservations.
+		budget, err := lockBudget(ctx, tx, spec.AccountID)
+		if err != nil {
+			return err
 		}
-		if status != store.AccountActive {
-			return ErrSuspended
+		spent, err := MonthSpend(ctx, tx, spec.AccountID, "")
+		if err != nil {
+			return err
 		}
-		err := tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token)
-			VALUES ($1, $2, $3, $4, 'starting', $5) RETURNING id`,
-			spec.AccountID, spec.KeyID, spec.ActorID, spec.TaskID, token).Scan(&p.ID)
-		if err != nil || spec.CacheKey == nil {
+		if p.MaxMicros = min(spec.MaxMicros, budget-spent); p.MaxMicros <= 0 {
+			return ErrOverLimit
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO runs (account_id, api_key_id, actor_id, task_id, state, start_token, reserved_micros)
+			VALUES ($1, $2, $3, $4, 'starting', $5, $6) RETURNING id`,
+			spec.AccountID, spec.KeyID, spec.ActorID, spec.TaskID, token, p.MaxMicros).Scan(&p.ID)
+		// A run with less budget than asked for can stop early, so its result
+		// is not for others.
+		if err != nil || spec.CacheKey == nil || p.MaxMicros < spec.MaxMicros {
 			return err
 		}
 		if spec.Refresh {
@@ -117,6 +140,8 @@ func (s *Service) Begin(ctx context.Context, spec Spec) (*Pending, error) {
 func (s *Service) Launch(ctx context.Context, p *Pending, path string, query url.Values, header http.Header, body []byte) (*apify.Run, *apify.Response, error) {
 	ctx, cancel := detach(ctx, 90*time.Second)
 	defer cancel()
+	query = maps.Clone(query)
+	query.Set("maxTotalChargeUsd", money.USD(p.MaxMicros))
 	h := header.Clone()
 	agent := h.Get("User-Agent")
 	if agent != "" {
@@ -196,7 +221,7 @@ func (s *Service) InvalidateStorage(ctx context.Context, id string) error {
 func (s *Service) attach(ctx context.Context, rowID string, run *apify.Run) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE runs SET apify_run_id = $2, state = 'running', last_error = ''
-			WHERE id = $1 AND apify_run_id IS NULL`, rowID, run.ID)
+			WHERE id = $1 AND (apify_run_id IS NULL OR apify_run_id = $2)`, rowID, run.ID)
 		if err != nil {
 			return store.Translate(err)
 		}
@@ -244,6 +269,9 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run) error 
 	if err != nil {
 		return err
 	}
+	if err := s.schedule(ctx, tx, row, account, run, finished); err != nil {
+		return err
+	}
 	if state == StateFinished || run.DefaultDatasetID == "" {
 		return nil
 	}
@@ -264,8 +292,8 @@ func (s *Service) observe(ctx context.Context, tx pgx.Tx, run *apify.Run) error 
 	return nil
 }
 
-// Reopen marks a run as running before an operation that restarts it, so that
-// a crash in between cannot hide the extra cost.
+// Reopen marks a run as running before an operation that keeps it going, so
+// that a crash in between cannot hide the extra cost.
 func (s *Service) Reopen(ctx context.Context, apifyRunID string) error {
 	return s.Store.InTx(ctx, func(tx pgx.Tx) error {
 		var status string
@@ -280,7 +308,8 @@ func (s *Service) Reopen(ctx context.Context, apifyRunID string) error {
 		if err := invalidate(ctx, tx, apifyRunID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "UPDATE runs SET state = 'running', finished_at = NULL WHERE apify_run_id = $1", apifyRunID)
+		_, err = tx.Exec(ctx, `UPDATE runs SET state = 'running', finished_at = NULL,
+			check_at = now() + make_interval(secs => $2) WHERE apify_run_id = $1`, apifyRunID, s.PollEvery.Seconds())
 		return err
 	})
 }
